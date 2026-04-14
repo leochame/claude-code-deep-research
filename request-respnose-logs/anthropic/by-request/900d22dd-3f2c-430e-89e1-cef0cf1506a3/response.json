@@ -1,0 +1,50 @@
+{
+  "schemaVersion": 1,
+  "capturedAt": "2026-03-25T05:50:53.284Z",
+  "requestId": "900d22dd-3f2c-430e-89e1-cef0cf1506a3",
+  "sessionId": null,
+  "type": "response",
+  "method": "POST",
+  "path": "/v1/messages?beta=true",
+  "provider": "中转站",
+  "apiFormat": "anthropic",
+  "contentType": "text/event-stream",
+  "statusCode": 200,
+  "truncated": false,
+  "isSse": true,
+  "body": {
+    "encoding": "utf8",
+    "text": "event: message_start\ndata: {\"type\": \"message_start\", \"message\": {\"id\": \"req_vrtx_011CZPGwrPVL2dZsWLCuf3as\", \"type\": \"message\", \"role\": \"assistant\", \"content\": [], \"model\": \"claude-opus-4-6-thinking\", \"stop_reason\": null, \"stop_sequence\": null, \"usage\": {\"input_tokens\": 21760, \"output_tokens\": 20}}}\n\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"CronList-1774417852100988737-3032\",\"name\":\"CronList\",\"input\":{}}}\n\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"reason\\\": \\\"检查当前 loop 状态\\\"}\"}}\n\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\",\"stop_sequence\":null},\"usage\":{\"input_tokens\":191,\"output_tokens\":61,\"cache_read_input_tokens\":21569}}\n\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n\n",
+    "byteLength": 972
+  },
+  "sse": {
+    "eventCount": 6,
+    "doneSeen": false,
+    "events": [
+      {
+        "event": "message_start",
+        "data": "{\"type\": \"message_start\", \"message\": {\"id\": \"req_vrtx_011CZPGwrPVL2dZsWLCuf3as\", \"type\": \"message\", \"role\": \"assistant\", \"content\": [], \"model\": \"claude-opus-4-6-thinking\", \"stop_reason\": null, \"stop_sequence\": null, \"usage\": {\"input_tokens\": 21760, \"output_tokens\": 20}}}"
+      },
+      {
+        "event": "content_block_start",
+        "data": "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"CronList-1774417852100988737-3032\",\"name\":\"CronList\",\"input\":{}}}"
+      },
+      {
+        "event": "content_block_delta",
+        "data": "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"reason\\\": \\\"检查当前 loop 状态\\\"}\"}}"
+      },
+      {
+        "event": "content_block_stop",
+        "data": "{\"type\":\"content_block_stop\",\"index\":0}"
+      },
+      {
+        "event": "message_delta",
+        "data": "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\",\"stop_sequence\":null},\"usage\":{\"input_tokens\":191,\"output_tokens\":61,\"cache_read_input_tokens\":21569}}"
+      },
+      {
+        "event": "message_stop",
+        "data": "{\"type\":\"message_stop\"}"
+      }
+    ]
+  }
+}

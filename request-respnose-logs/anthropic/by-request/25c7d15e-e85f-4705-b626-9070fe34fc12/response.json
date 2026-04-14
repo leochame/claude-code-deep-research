@@ -1,0 +1,94 @@
+{
+  "schemaVersion": 1,
+  "capturedAt": "2026-03-25T05:50:43.656Z",
+  "requestId": "25c7d15e-e85f-4705-b626-9070fe34fc12",
+  "sessionId": null,
+  "type": "response",
+  "method": "POST",
+  "path": "/v1/messages?beta=true",
+  "provider": "中转站",
+  "apiFormat": "anthropic",
+  "contentType": "text/event-stream",
+  "statusCode": 200,
+  "truncated": false,
+  "isSse": true,
+  "body": {
+    "encoding": "utf8",
+    "text": "event: message_start\ndata: {\"type\": \"message_start\", \"message\": {\"id\": \"req_vrtx_011CZPGw3YgDe16g4zqFjdY6\", \"type\": \"message\", \"role\": \"assistant\", \"content\": [], \"model\": \"claude-opus-4-6-thinking\", \"stop_reason\": null, \"stop_sequence\": null, \"usage\": {\"input_tokens\": 21592, \"output_tokens\": 6}}}\n\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"The user is asking if there\"}}\n\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"'s a currently\"}}\n\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\" running loop. Let\"}}\n\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\" me check the c\"}}\n\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"ron\"}}\n\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\" jobs\"}}\n\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\".\"}}\n\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"\"}}\n\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"claude#RXYwQkNrZ0lEQkFDR0FJcVFQd2xpWVRscFA3ZjluL1pPMXlxSjZRZkp1SU85SVpLY2s0ME11akMybUM3WFFCclpzQzQ0WW1ZN1RKeEF1b1JrcnhRRmZLbDV1ejh0c1VJS3V5UUlTY1NERjdaazgrWWRWZk9xZ0gvUkJvTU5GVmdWWkNobWlsTU9uTFlJakI4MmY3TVJ0YjZoSFlzWGlvTk1VaXZxVEIzWlNHNlVicUhPWkN0bW1md25vVUNSZEJoT0crWTd0M2YyeVZESlpFcVkrdW1sSFJDWGdtdWJaYnhmaDNjUzlnL3VXbVJ5bVZxNTN4cGgzOWhTUEMzVlNiZnlsL1UzYTQ2czVGN2ZkMkx6Vm9UUjg3T3lrVGlQZ1lPZkQvVWtYVmpwZnV1YkE0cURkNU5iU1dWOWhZWmgvOTl3ZzBCOUlkdzlHVENWN0NnaUpVNjZoZ0I=\"}}\n\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"CronList-1774417843257375881-3029\",\"name\":\"CronList\",\"input\":{}}}\n\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"reason\\\": \\\"检查当前是否有正在运行的 loop/cron 任务\\\"}\"}}\n\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\",\"stop_sequence\":null},\"usage\":{\"input_tokens\":21592,\"output_tokens\":100}}\n\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n\n",
+    "byteLength": 2839
+  },
+  "sse": {
+    "eventCount": 17,
+    "doneSeen": false,
+    "events": [
+      {
+        "event": "message_start",
+        "data": "{\"type\": \"message_start\", \"message\": {\"id\": \"req_vrtx_011CZPGw3YgDe16g4zqFjdY6\", \"type\": \"message\", \"role\": \"assistant\", \"content\": [], \"model\": \"claude-opus-4-6-thinking\", \"stop_reason\": null, \"stop_sequence\": null, \"usage\": {\"input_tokens\": 21592, \"output_tokens\": 6}}}"
+      },
+      {
+        "event": "content_block_start",
+        "data": "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}"
+      },
+      {
+        "event": "content_block_delta",
+        "data": "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"The user is asking if there\"}}"
+      },
+      {
+        "event": "content_block_delta",
+        "data": "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"'s a currently\"}}"
+      },
+      {
+        "event": "content_block_delta",
+        "data": "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\" running loop. Let\"}}"
+      },
+      {
+        "event": "content_block_delta",
+        "data": "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\" me check the c\"}}"
+      },
+      {
+        "event": "content_block_delta",
+        "data": "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"ron\"}}"
+      },
+      {
+        "event": "content_block_delta",
+        "data": "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\" jobs\"}}"
+      },
+      {
+        "event": "content_block_delta",
+        "data": "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\".\"}}"
+      },
+      {
+        "event": "content_block_delta",
+        "data": "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"\"}}"
+      },
+      {
+        "event": "content_block_delta",
+        "data": "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"claude#RXYwQkNrZ0lEQkFDR0FJcVFQd2xpWVRscFA3ZjluL1pPMXlxSjZRZkp1SU85SVpLY2s0ME11akMybUM3WFFCclpzQzQ0WW1ZN1RKeEF1b1JrcnhRRmZLbDV1ejh0c1VJS3V5UUlTY1NERjdaazgrWWRWZk9xZ0gvUkJvTU5GVmdWWkNobWlsTU9uTFlJakI4MmY3TVJ0YjZoSFlzWGlvTk1VaXZxVEIzWlNHNlVicUhPWkN0bW1md25vVUNSZEJoT0crWTd0M2YyeVZESlpFcVkrdW1sSFJDWGdtdWJaYnhmaDNjUzlnL3VXbVJ5bVZxNTN4cGgzOWhTUEMzVlNiZnlsL1UzYTQ2czVGN2ZkMkx6Vm9UUjg3T3lrVGlQZ1lPZkQvVWtYVmpwZnV1YkE0cURkNU5iU1dWOWhZWmgvOTl3ZzBCOUlkdzlHVENWN0NnaUpVNjZoZ0I=\"}}"
+      },
+      {
+        "event": "content_block_stop",
+        "data": "{\"type\":\"content_block_stop\",\"index\":0}"
+      },
+      {
+        "event": "content_block_start",
+        "data": "{\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"CronList-1774417843257375881-3029\",\"name\":\"CronList\",\"input\":{}}}"
+      },
+      {
+        "event": "content_block_delta",
+        "data": "{\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"reason\\\": \\\"检查当前是否有正在运行的 loop/cron 任务\\\"}\"}}"
+      },
+      {
+        "event": "content_block_stop",
+        "data": "{\"type\":\"content_block_stop\",\"index\":1}"
+      },
+      {
+        "event": "message_delta",
+        "data": "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\",\"stop_sequence\":null},\"usage\":{\"input_tokens\":21592,\"output_tokens\":100}}"
+      },
+      {
+        "event": "message_stop",
+        "data": "{\"type\":\"message_stop\"}"
+      }
+    ]
+  }
+}
