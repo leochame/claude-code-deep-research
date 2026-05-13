@@ -1,0 +1,6 @@
+/*
+!/.gitignore
+!/research/
+!/research/**
+
+.DS_Store

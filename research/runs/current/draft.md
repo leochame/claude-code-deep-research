@@ -1,73 +1,73 @@
-# Claude Code 的 context-compression：把多条压缩路径收敛成同一种“会话重写协议”
+# Claude Code 如何把多个 agent 组装成一套本地 team runtime
 
-这篇文章要回答的不是“Claude Code 里有哪些 compact 功能”，而是更具体的问题：当会话已经逼近上下文上限时，系统如何把原来的长历史改写成一份还能继续执行的新上下文；自动压缩、手动 `/compact`、局部 summarize 和 session memory compaction 又是怎样接到同一套实现上的。
+先说明证据边界。本文只依据当前 checkout 中可以直接确认的仓库实现写作，并与 `research/evidence/agents-team.md` 保持一致。当前可以直接确认的事实是：`TeamCreateTool` 会同时写 team config、初始化共享 task list，并在 leader 会话里建立 `AppState.teamContext`；`spawnTeammate()` 会先生成统一 teammate identity，再把成员放进不同 backend；共享 task list 与 mailbox 都是带锁的本地文件协议；process teammate 会依赖 CLI 注入的动态身份恢复 `teamContext`，in-process teammate 则依赖 `AsyncLocalStorage` 保存自己的运行态。源码没有直接写出设计动机的地方，本文只做受控提炼。另一个必须单独说明的边界是：当前 checkout 能直接证明 in-process teammate 存在 idle 循环、会处理 mailbox 并自主 claim 任务，但不能把这套轮询细节逐项外推到所有 pane backend。
 
-基于当前仓库，`context-compression` 更接近一层统一的会话再表示机制，而不是单个命令。不同入口确实有不同触发条件，但压缩完成后都会尽量收敛为同一组结果部件：`compact_boundary`、summary message、可选的 `messagesToKeep`，以及压缩后重新附着的 attachments / hooks。`CompactionResult` 和 `buildPostCompactMessages()` 直接把这套结果固定成 `boundaryMarker -> summaryMessages -> messagesToKeep -> attachments -> hookResults`，说明主循环真正接受的是一种“压缩后的标准会话形态”，而不只是“一段摘要文本” ([src/services/compact/compact.ts:299](/Users/leocham/Documents/code/claude-code/src/services/compact/compact.ts#L299), [src/services/compact/compact.ts:330](/Users/leocham/Documents/code/claude-code/src/services/compact/compact.ts#L330))。
+本文只回答一个问题：Claude Code 里的 `agent team`，到底是不是 leader 临时维护的一层协作抽象。就当前实现看，更准确的答案是，它是一套本地 team runtime。这个 runtime 不是靠 leader 在内存里“记住谁是谁”就能成立，而是依赖四类部件一起工作：team config 负责成员注册与生命周期事实，共享 task list 负责团队工作池，mailbox 负责结构化协作消息，每个会话里的 `AppState.teamContext` 负责把这些共享事实装配成本会话当前可运行的状态。team 之所以不是 subagent 的别名，也正是因为它多了这套本地协议层。
 
-## 一、这套机制先解决的是“如何声明一个新的上下文起点”
+## 1. TeamCreate 做的不是命名，而是把 team runtime bootstrap 出来
 
-Claude Code 没把 compact 做成“在旧 transcript 后面追加说明”。`getMessagesAfterCompactBoundary()` 会从最近一次 `compact_boundary` 开始截取模型侧上下文；一旦 boundary 出现，boundary 之前的历史就不再属于后续请求的当前输入 ([src/utils/messages.ts:4643](/Users/leocham/Documents/code/claude-code/src/utils/messages.ts#L4643))。这意味着 compact 的语义不是“保留原会话，再补一段总结”，而是显式写出“从这里开始，后续推理应以新的压缩表示为准”。
+`src/tools/TeamCreateTool/TeamCreateTool.ts` 里的 `TeamCreateTool` 并不是先起个 team 名字、再让后续逻辑自己想办法协作。它在一次 tool call 里同时建立了 team runtime 需要的三个基础锚点。
 
-这个新起点不是隐含规则，而是落进消息元数据。`createCompactBoundaryMessage()` 会把触发来源 `trigger`、压缩前 token 数 `preTokens`、用户补充上下文 `userContext`、以及本次压缩覆盖的消息数 `messagesSummarized` 放进 `compactMetadata`；如果需要把新链路接回旧 transcript，还会记录 `logicalParentUuid` ([src/utils/messages.ts:4530](/Users/leocham/Documents/code/claude-code/src/utils/messages.ts#L4530))。局部 summarize 还会把 `direction` 等信息写进 summary message 的 `summarizeMetadata`，让系统和界面都知道这次改写覆盖的是前缀还是后缀，而不是只看到一段孤立摘要 ([src/services/compact/compact.ts:1028](/Users/leocham/Documents/code/claude-code/src/services/compact/compact.ts#L1028))。
+第一个锚点是 team config。创建过程中，系统会生成确定性的 `leadAgentId`，然后把 `teamName`、`leadSessionId`、leader 成员记录和 team 级元数据写入 `getTeamFilePath(finalTeamName)` 对应的配置文件。`src/utils/swarm/teamHelpers.ts` 表明这份文件不是静态配置，而是团队运行时注册表。`TeamFile` 里直接保存 `leadSessionId`、`hiddenPaneIds`、`teamAllowedPaths`，以及每个成员的 `backendType`、`isActive`、`mode`、`worktreePath` 等信息；`setMemberActive`、`setMemberMode`、`cleanupSessionTeams`、`cleanupTeamDirectories` 进一步说明 team 有明确的生命周期与清理路径。
 
-这也是为什么简单删历史在这里不够用。Claude Code 需要的不是“少几条消息”，而是一条被明确标记的新边界。`sdkMessageAdapter`、`CompactBoundaryMessage` 和 `CompactSummary` 都说明 compact 结果会被作为显式会话事件渲染出来，而不是隐藏在内部状态里 ([src/remote/sdkMessageAdapter.ts:133](/Users/leocham/Documents/code/claude-code/src/remote/sdkMessageAdapter.ts#L133), [src/components/messages/CompactBoundaryMessage.tsx:1](/Users/leocham/Documents/code/claude-code/src/components/messages/CompactBoundaryMessage.tsx#L1), [src/components/CompactSummary.tsx:1](/Users/leocham/Documents/code/claude-code/src/components/CompactSummary.tsx#L1))。从实现结构上看，系统希望“会话已被改写”本身就是一种可见、可恢复、可继续追加的新状态。
+第二个锚点是共享 task list。创建 team 时，`TeamCreateTool` 会先 `resetTaskList(sanitizeName(finalTeamName))`，再调用 `setLeaderTeamName(...)`。这一步要和 `src/utils/tasks.ts` 里的 `getTaskListId()` 一起看。任务目录解析优先级不是简单按 session id 走，而是优先把 in-process teammate、process teammate 和 leader 都收敛到同一个 team 级 task list。换句话说，TeamCreate 在 runtime 出生时就把团队工作池建好了，而不是等 leader 之后临时给不同成员分配各自任务区。
 
-## 二、统一协议的关键不只是 summary，而是四类压缩后部件
+第三个锚点是 leader 会话内的控制面。创建完成后，leader 的 `AppState` 会立即写入 `teamContext`，其中至少包含 `teamName`、`teamFilePath`、`leadAgentId` 和 leader 自己在 `teammates` map 里的身份记录。源码里还专门区分了 leader 与普通 teammate，避免把 leader 当成普通成员处理而破坏 inbox polling 等行为。这说明 leader 在 runtime 里的角色不是“第一个 worker”，而是 team 控制面的入口。
 
-`CompactionResult` 暴露的结果字段已经说明 compact 的核心产物不是单一摘要，而是一组必须一起成立的结构件 ([src/services/compact/compact.ts:299](/Users/leocham/Documents/code/claude-code/src/services/compact/compact.ts#L299))。
+因此，TeamCreate 的结果不是“从现在起可以多人协作”这种语义开关，而是直接把 team roster、共享任务池和 leader 控制面一起落地。没有这一步，后续的 teammate 发现、共享任务、mailbox 路由、权限往返和恢复链路都没有共同依附的运行时基础。
 
-第一类是 `compact_boundary`。它负责声明新起点，并携带压缩后仍要保留的结构信息。完整 compact 和 session memory compact 还会把 `preCompactDiscoveredTools` 写回 boundary，因为摘要文本本身不会保留原来的 tool discovery 细节，但后续 schema 过滤仍然要知道压缩前已经出现过哪些 deferred tools ([src/services/compact/compact.ts:587](/Users/leocham/Documents/code/claude-code/src/services/compact/compact.ts#L587), [src/services/compact/sessionMemoryCompact.ts:454](/Users/leocham/Documents/code/claude-code/src/services/compact/sessionMemoryCompact.ts#L454))。
+## 2. Claude Code 先统一 teammate 身份，再把成员分发到不同 backend
 
-第二类是 summary message。它把被折叠掉的历史改写成新的自然语言表示，但源码并没有把它当成 compact 的全部结果，而只是 post-compact 数组里的一个部分。这个区分很重要，因为很多运行态无法只靠自然语言摘要可靠恢复。
+`src/tools/shared/spawnMultiAgent.ts` 暴露出 team runtime 的第二个关键事实：Claude Code 对 teammate 的抽象，先是“团队成员身份”，然后才是“这个成员跑在哪个执行载体上”。
 
-第三类是 `messagesToKeep`，也就是保留段。`annotateBoundaryWithPreservedSegment()` 会把保留段的 `headUuid`、`tailUuid` 和新的 `anchorUuid` 写入 boundary；不同压缩方向只是在锚点选择上不同，协议本身没有变 ([src/services/compact/compact.ts:349](/Users/leocham/Documents/code/claude-code/src/services/compact/compact.ts#L349))。这说明“保留原消息链的一部分”在这里不是实现细节，而是压缩协议的正式组成部分。
+`spawnTeammate()` 在 backend 分流之前，先固定一组团队级身份字段，例如 `agentId`、`agentName`、`teamName`、颜色、model、`planModeRequired` 和 `parentSessionId`。这组字段不是附属元数据，而是 team runtime 的统一身份层。team file 需要它们维护 roster；leader 的 `AppState.teamContext.teammates` 需要它们维护当前成员视图；mailbox 需要它们确定收件人与发件人；恢复逻辑也要靠这些字段把新会话重新接回原来的 team。
 
-第四类是 attachments 和 hooks。完整 compact 与局部 compact 在摘要生成后都会重建 read-file 状态、异步 agent 附件、plan、plan mode、skills、deferred tool delta、agent listing、MCP instructions，并重新运行 session-start hooks，让压缩后的第一轮请求仍处于合法运行环境中 ([src/services/compact/compact.ts:907](/Users/leocham/Documents/code/claude-code/src/services/compact/compact.ts#L907), [src/services/compact/compact.ts:950](/Users/leocham/Documents/code/claude-code/src/services/compact/compact.ts#L950), [src/services/compact/compact.ts:973](/Users/leocham/Documents/code/claude-code/src/services/compact/compact.ts#L973))。因此，Claude Code 的 compact 更像“重建一个可继续执行的最小会话”，而不是“总结一下刚才聊了什么”。
+身份固定后，系统才按 backend 能力分流。`src/utils/swarm/backends/registry.ts` 说明这里有一套固定优先级：tmux 环境优先 tmux，满足 iTerm2 条件时走 iTerm2，无法使用 pane backend 时回退到 in-process。这里真正重要的不是“支持多少种启动方式”，而是这些方式都被压进同一个身份模型里。对 pane backend，`spawnMultiAgent.ts` 会把 `--agent-id`、`--agent-name`、`--team-name`、`--agent-color`、`--parent-session-id` 等身份参数显式拼进 CLI；对 in-process backend，则通过 `spawnInProcessTeammate()` / `startInProcessTeammate()` 在同进程里启动隔离 runner。
 
-## 三、所谓“多条压缩路径”，本质上是在三处发生分化
+`src/utils/teammate.ts` 与 `src/utils/teammateContext.ts` 把这种统一继续落成 API 约束。in-process teammate 从 `AsyncLocalStorage` 里的 `TeammateContext` 读取身份，process teammate 从 CLI 注入的 `dynamicTeamContext` 读取身份；`getAgentId()`、`getAgentName()`、`getTeamName()` 明确把两种来源收敛到同一套 teammate identity API。也就是说，backend 差异被限制在“身份如何注入”这一层，而 task list、mailbox、teamContext 这些上层协议面对的是同一种成员对象。
 
-如果只看入口，当前仓库确实有几条不同的压缩路径。但把它们写成功能列表会错过主线，因为它们最终都往同一份 `CompactionResult` 收敛。真正发生差异的地方只有三类：什么时候触发、摘要从哪里来、哪些原消息要保留。
+这里有一个重要但需要收住强度的观察。pane teammate 的首条 prompt 通过 mailbox 投递，in-process teammate 的首轮工作则由 runner 直接启动；两者起步方式不同，但这并不改变它们都先被登记进 team file、拥有同一组 team 身份、共享同一套 task list 与 mailbox 协议。就实现结构看，决定一个执行体是否属于 team 的，不是它第一条 prompt 从哪里来，而是它是否已经进入这套 team runtime。
 
-自动压缩负责的是触发时机。`autoCompactIfNeeded()` 先判断是否达到阈值，再优先尝试 session memory compaction；只有这条快路径不可用时，才退回传统 compact ([src/services/compact/autoCompact.ts:241](/Users/leocham/Documents/code/claude-code/src/services/compact/autoCompact.ts#L241), [src/services/compact/autoCompact.ts:282](/Users/leocham/Documents/code/claude-code/src/services/compact/autoCompact.ts#L282))。同一个文件里还明确做了递归守门和连续失败熔断，说明 auto path 的职责是“在合适时机启动压缩，并避免把会话拖进自激循环”，而不是定义另一种结果格式 ([src/services/compact/autoCompact.ts:169](/Users/leocham/Documents/code/claude-code/src/services/compact/autoCompact.ts#L169), [src/services/compact/autoCompact.ts:257](/Users/leocham/Documents/code/claude-code/src/services/compact/autoCompact.ts#L257))。
+## 3. Team 协作的中心不是 leader 内存调度，而是 task list 与 mailbox 两条本地协议
 
-手动 `/compact` 改的是发起方式，不是压缩后结构。命令入口会先把消息投影到最近一次 boundary 之后，避免已经被旧 compact 覆盖的历史再次参与总结；若用户没有自定义 instructions，则先试 session memory compaction，再根据模式选择 reactive path 或传统 compact，而传统 compact 前还会先跑一次 `microcompactMessages()` ([src/commands/compact/compact.ts:46](/Users/leocham/Documents/code/claude-code/src/commands/compact/compact.ts#L46), [src/commands/compact/compact.ts:58](/Users/leocham/Documents/code/claude-code/src/commands/compact/compact.ts#L58), [src/commands/compact/compact.ts:92](/Users/leocham/Documents/code/claude-code/src/commands/compact/compact.ts#L92))。因此 `/compact` 更像人工显式触发统一协议。
+这篇 topic 最核心的实现事实，是 Claude Code 没有把 team 协作做成 leader 进程内的一套临时派工逻辑，而是拆成两条跨会话共享的本地协议。
 
-局部 summarize 改的是保留段方向。`partialCompactConversation()` 根据 `from` 和 `up_to` 选择“保留前缀”还是“保留后缀”，但最终仍然创建 boundary、summary、messagesToKeep、attachments 和 hookResults；只是在 `anchorUuid` 的选取上区分 prefix-preserving 与 suffix-preserving ([src/services/compact/compact.ts:772](/Users/leocham/Documents/code/claude-code/src/services/compact/compact.ts#L772), [src/services/compact/compact.ts:1080](/Users/leocham/Documents/code/claude-code/src/services/compact/compact.ts#L1080))。这说明消息选择器里的 summarize 不是轻量 UI 特效，而是统一压缩协议的局部改写模式。
+第一条协议是共享 task list。`src/utils/tasks.ts` 把任务池落在 `~/.claude/tasks/{taskListId}/` 下，每个任务都是独立 JSON 文件；`createTask`、`claimTask`、`updateTask`、`resetTaskList` 都通过文件锁串行化。这个实现直接说明 task list 从一开始就面向跨进程并发访问，而不是单进程内存数组。只要多个执行体解析到同一个 `taskListId`，它们看到的就是同一份团队工作池。
 
-session memory compaction 改的是摘要来源。`trySessionMemoryCompaction()` 不再在临界点临时总结整段历史，而是读取后台已维护的 session memory，按 `lastSummarizedMessageId` 和最小保留条件计算 `messagesToKeep`，再把结果封装回同样的 `CompactionResult` ([src/services/compact/sessionMemoryCompact.ts:514](/Users/leocham/Documents/code/claude-code/src/services/compact/sessionMemoryCompact.ts#L514), [src/services/compact/sessionMemoryCompact.ts:571](/Users/leocham/Documents/code/claude-code/src/services/compact/sessionMemoryCompact.ts#L571), [src/services/compact/sessionMemoryCompact.ts:592](/Users/leocham/Documents/code/claude-code/src/services/compact/sessionMemoryCompact.ts#L592))。
+这条协议在 in-process teammate 路径上还有直接运行时证据。`src/utils/swarm/inProcessRunner.ts` 里，teammate 完成一轮工作后不会退出，而是进入持续轮询：先检查 `shutdown_request`，再优先处理 leader 消息，再处理 peer 消息，最后尝试从 task list 里 claim 未领取任务。至少对这条路径，可以直接确认两点。第一，teammate 在 idle 后仍然保留为持续存在的团队成员，而不是“一次 prompt 跑完即销毁”的调用结果。第二，空闲成员可以自主从共享任务池取活，而不是只能等待 leader 下一次显式派发。
 
-所以，如果要把 `context-compression` 解释成实现方案，最准确的说法不是“仓库里有几种压缩功能”，而是“仓库定义了一种统一的会话重写协议，几条入口只在触发时机、摘要来源和保留段选择上分化”。
+第二条协议是结构化 mailbox。`src/utils/teammateMailbox.ts` 把 inbox 放在 `~/.claude/teams/{team}/inboxes/{agent}.json`，写入和标记已读同样带锁。更关键的是，mailbox 里放的不是普通聊天文本，而是一组显式协议消息。当前能直接确认的类型包括 `idle_notification`、`permission_request/response`、`sandbox_permission_request/response`、`shutdown_request/shutdown_approved/shutdown_rejected`、`mode_set_request`、`plan_approval_request/response`；`isStructuredProtocolMessage()` 进一步把它们定义成“协议消息”，而不是普通对话内容。
 
-## 四、保留段和状态回灌一起保证“压缩后还能继续跑”
+leader 侧的 `src/hooks/useInboxPoller.ts` 则证明 mailbox 不是附属信道，而是控制面主通道。leader 会从 inbox 中消费 shutdown 响应、plan approval 响应、permission 响应等消息，并据此更新 team file、task 状态和 `AppState`。`src/utils/swarm/teammateInit.ts` 还表明 process teammate 停止时会通过 Stop hook 给 leader 发 `idle_notification`，并把自己在 team file 中标记为 idle。换句话说，很多关键控制动作并不是通过共享内存直连完成的，而是靠 mailbox 这种本地消息协议完成收束。
 
-当前实现里，`messagesToKeep` 不是“最近几条消息”的近似词，而是一段经过约束修正的最小可运行尾部。`calculateMessagesToKeepIndex()` 会从 `lastSummarizedMessageId` 开始向前扩展，直到满足最小 token 和最小文本消息配额；`adjustIndexToPreserveAPIInvariants()` 还会继续回退起点，避免把 `tool_use` / `tool_result` 对拆开，也避免切断与 assistant 同 id 的 thinking 片段 ([src/services/compact/sessionMemoryCompact.ts:232](/Users/leocham/Documents/code/claude-code/src/services/compact/sessionMemoryCompact.ts#L232), [src/services/compact/sessionMemoryCompact.ts:324](/Users/leocham/Documents/code/claude-code/src/services/compact/sessionMemoryCompact.ts#L324))。直接证据能支持的结论是：这里保留的是“满足 API 和链路约束的尾部段”，而不是单纯按条数截断。
+所以，team 协作的中心事实不是“leader 会不会聪明地调度 worker”，而是 Claude Code 先把共享工作池和结构化消息流做成了本地协议。leader 很重要，但它不是唯一调度者；成员可以自己 claim 任务、直接互发消息、响应 shutdown、参与 permission 与 plan approval 往返。这也是 team runtime 带有明显去中心化特征的原因。
 
-磁盘恢复也围绕 preserved segment 做了专门修补。`sessionStorage` 中的 relink 逻辑会读取 boundary 上的 `preservedSegment` 元数据，把保留段 head 挂回新的 anchor；如果链路状态已经不可靠，则放弃 relink，转而保留完整 pre-compact 历史，避免恢复出错误链路 ([src/utils/sessionStorage.ts:1843](/Users/leocham/Documents/code/claude-code/src/utils/sessionStorage.ts#L1843))。这进一步说明 preserved segment 不是内存层小技巧，而是 transcript 恢复协议的一部分。
+需要明确边界的地方也在这里。当前 checkout 可以直接证明 in-process teammate 会在 idle 循环中自主 claim task，并逐步消费 mailbox；对 pane backend，只能直接确认它们共享同一 task list、同一 mailbox、同一身份模型与相同的控制消息类型，不能据此写成“所有 backend 都逐项复现了 in-process 的轮询顺序”。
 
-但只保存消息链仍然不够，所以 attachments / hooks 也必须一起回灌。完整 compact 和 partial compact 都会显式重建文件、计划、技能、工具和 MCP 相关附件；session memory compact 虽然更轻，但仍会重新运行 `processSessionStartHooks('compact', ...)`，并把 compact 后还需要的附件重新拼回消息数组 ([src/services/compact/sessionMemoryCompact.ts:584](/Users/leocham/Documents/code/claude-code/src/services/compact/sessionMemoryCompact.ts#L584), [src/services/compact/sessionMemoryCompact.ts:592](/Users/leocham/Documents/code/claude-code/src/services/compact/sessionMemoryCompact.ts#L592))。从实现上看，Claude Code 不相信“模型读完摘要就能自己恢复环境”，而是把恢复动作编码进 compact 协议本身。
+## 4. Team 之所以能跨 session 成立，是因为状态被拆成三层载体
 
-## 五、session memory 的位置不是旁支，而是优先快路径
+如果把 team runtime 只理解成一个 `teamContext` 对象，就会误判它是 leader 会话里的单进程抽象。当前实现更接近“三层状态拼装”。
 
-`trySessionMemoryCompaction()` 的控制流很清楚：先检查 feature gate，初始化配置，等待正在进行的抽取结束，再读取 session memory 文件；如果文件不存在、内容仍是空模板，或 `lastSummarizedMessageId` 无法在当前消息数组中定位，就直接返回 `null`，把控制权交回传统 compact ([src/services/compact/sessionMemoryCompact.ts:514](/Users/leocham/Documents/code/claude-code/src/services/compact/sessionMemoryCompact.ts#L514), [src/services/compact/sessionMemoryCompact.ts:534](/Users/leocham/Documents/code/claude-code/src/services/compact/sessionMemoryCompact.ts#L534), [src/services/compact/sessionMemoryCompact.ts:551](/Users/leocham/Documents/code/claude-code/src/services/compact/sessionMemoryCompact.ts#L551))。这说明 session memory 在当前实现里是优先尝试的快速路径，但并不是不可失败的主路径。
+第一层是磁盘上的稳定事实。team file 保存 roster、leader 身份和成员运行元数据；task list 保存团队工作池；inbox 文件保存尚未消费的协议消息。因为这三类状态都落在 `~/.claude` 下的本地目录，team 才能跨 session 存活，而不会被某个进程的内存边界截断。
 
-它之所以值得单独讲，是因为摘要生产被前移到了平时。`extractSessionMemory()` 作为 post-sampling hook 异步运行，只在主 REPL 线程和 gate 打开时触发；成功后会在安全条件下推进 `lastSummarizedMessageId` ([src/services/SessionMemory/sessionMemory.ts:266](/Users/leocham/Documents/code/claude-code/src/services/SessionMemory/sessionMemory.ts#L266), [src/services/SessionMemory/sessionMemory.ts:336](/Users/leocham/Documents/code/claude-code/src/services/SessionMemory/sessionMemory.ts#L336))。真正把 session memory 塞回 compact summary 前，`truncateSessionMemoryForCompact()` 还会按 section 做截断，避免 session memory 自己把压缩后的预算再次吃满 ([src/services/SessionMemory/prompts.ts:248](/Users/leocham/Documents/code/claude-code/src/services/SessionMemory/prompts.ts#L248))。
+第二层是每个会话自己的 `AppState.teamContext`。它不是 team file 的被动镜像，而是本会话真正用来运行 team 功能的控制面。leader 依赖它知道自己当前带的 team、需要轮询哪个 inbox、应该展示哪些 teammates；teammate 依赖它知道自己属于哪个 team、自己的 `selfAgentId/selfAgentName` 是什么、leader 是谁。`src/utils/swarm/reconnection.ts` 直接证明了这种会话级重建过程：`computeInitialTeamContext()` 会在会话启动时读取动态身份和 team file，生成新的 `teamContext`；恢复路径里的 `initializeTeammateContextFromSession()` 也会根据 transcript 中留下的 `teamName/agentName` 重新建立这层状态。
 
-源码没有把设计理由直接写成注释，因此这里需要控制表述强度。基于“后台维护 session memory，压缩时优先复用，若压缩后仍超过阈值则回退传统 compact”这条控制流，可以做一个高可信推断：session memory 的主要作用应当是把摘要生成的一部分成本和不确定性前移到日常维护阶段，而不是等会话逼近极限时再临时总结全部旧历史 ([src/services/compact/sessionMemoryCompact.ts:598](/Users/leocham/Documents/code/claude-code/src/services/compact/sessionMemoryCompact.ts#L598))。
+第三层是 mailbox 驱动的时序控制流。虽然 mailbox 物理上也落盘，但它与 team file、task list 的职责不同。permission、sandbox permission、shutdown、mode set、plan approval 这些动作都有明显的请求方、响应方与消费顺序，不适合退化成 team file 的静态字段，也不适合直接附着在 task 本身上。Claude Code 把这类控制流拆进独立 inbox 协议，说明这套 runtime 从一开始就区分了“稳定团队事实”“共享工作池”和“时序化协作消息”。
 
-## 六、失败切换和传输保护说明它首先是一套生存机制
+把三层合起来看，team runtime 才真正成立。每个成员可能跑在同一进程，也可能跑在 tmux、iTerm2 或其他 pane backend 里，但它们仍然能构成一个 team，因为共享事实在磁盘上，会话控制面在 `AppState` 里，时序化协作通过 mailbox 续接。这也解释了为什么 team 不是 leader 单独持有的一块内存对象。
 
-`context-compression` 在这里的优先目标不是“总结得漂亮”，而是“在快超限时把会话救下来并继续执行”。失败链路很能说明这一点。
+## 5. `team != subagent` 的根本差异，是运行时组织方式不同
 
-第一层切换发生在压缩入口。自动压缩先试 session memory，失败再退回传统 compact；连续失败过多则直接触发熔断，避免会话在每轮都重复发起注定失败的压缩 ([src/services/compact/autoCompact.ts:257](/Users/leocham/Documents/code/claude-code/src/services/compact/autoCompact.ts#L257), [src/services/compact/autoCompact.ts:282](/Users/leocham/Documents/code/claude-code/src/services/compact/autoCompact.ts#L282), [src/services/compact/autoCompact.ts:338](/Users/leocham/Documents/code/claude-code/src/services/compact/autoCompact.ts#L338))。
+`src/tools/AgentTool/AgentTool.tsx` 把这条边界实现得很直接。带 `team_name` 且带 `name` 的调用会进入 `spawnTeammate()`；否则才走普通 agent/subagent 路径。源码还额外限制 teammate 不能继续 spawn teammate，并限制 in-process teammate 不得再启动 background subagent。这说明 team 和 subagent 在实现里不是同一个机制开不同开关，而是两条不同运行时路径。
 
-第二层切换发生在摘要请求本身。完整 compact 与 partial compact 都处理 `prompt_too_long` 场景：如果连压缩请求自己都太长，就裁掉最老的一组 API round 后重试，而不是直接放弃 ([src/services/compact/compact.ts:451](/Users/leocham/Documents/code/claude-code/src/services/compact/compact.ts#L451), [src/services/compact/compact.ts:472](/Users/leocham/Documents/code/claude-code/src/services/compact/compact.ts#L472), [src/services/compact/compact.ts:863](/Users/leocham/Documents/code/claude-code/src/services/compact/compact.ts#L863), [src/services/compact/compact.ts:882](/Users/leocham/Documents/code/claude-code/src/services/compact/compact.ts#L882))。这说明当前实现承认“压缩也会太长”，并把退路编码到了 compact 过程内部。
+subagent 更接近一次受控委派。调用者把 prompt 交给一个隔离执行体，等待它处理并把结果回给 caller。它当然也可能有独立 transcript、独立工具执行和独立 worktree，但默认结构仍然是 caller/worker。
 
-第三层保护发生在远端 transport。`useRemoteSession` 会把重复的 `status='compacting'` 当作 keep-alive，不重复渲染成消息，并在收到 `compact_boundary` 后清掉 compacting 状态 ([src/hooks/useRemoteSession.ts:219](/Users/leocham/Documents/code/claude-code/src/hooks/useRemoteSession.ts#L219))。更底层的 `SessionsWebSocket` 还对 compaction 期间可能出现的 `4001 session not found` 做有限次重连，因为服务器可能在 worker 忙于 compaction API 调用时短暂把 session 视为 stale ([src/remote/SessionsWebSocket.ts:18](/Users/leocham/Documents/code/claude-code/src/remote/SessionsWebSocket.ts#L18), [src/remote/SessionsWebSocket.ts:238](/Users/leocham/Documents/code/claude-code/src/remote/SessionsWebSocket.ts#L238))。这部分直接证据说明，仓库作者把“压缩过程中连接不要误判为死掉”也当成了 context-compression 的配套恢复链路。
+teammate 的单位则是“协作成员”。一旦进入 `spawnTeammate()`，它就必须被登记进 team roster，获得稳定身份，加入共享 task list，接入 direct message、idle 通知、shutdown 协商、permission 往返和 plan approval 这类 mailbox 协议。对这类成员来说，单次 prompt 不是唯一存在理由；它属于一个持续存在的 team runtime。
 
-把这些路径连起来看，Claude Code 当前仓库里的 `context-compression` 更适合被理解成一层统一的会话重写与恢复协议。自动压缩、手动 `/compact`、局部 summarize 和 session memory compaction 不是几套互不相干的功能，而是围绕同一份压缩后结构在不同入口上做分工：有的决定何时触发，有的改变摘要来源，有的改变保留段方向；而 preserved segment、状态回灌、PTL retry 和远端重连则共同保证改写后的会话仍然能继续运行。
+因此，`team != subagent` 在当前仓库里不是文案层面的区分，而是结构层面的边界。team 依赖 team config、共享 task list、mailbox 与 `teamContext` 共同成立；subagent 默认不进入这套长期协作基础设施。两者都叫 agent，但一个是团队协作成员，一个是一次任务委派出来的 worker。
 
-## 证据边界
+## 结论
 
-基于当前 checkout，可以直接确认的部分是：当前仓库确实存在多条压缩入口，但它们会收敛到统一的 `CompactionResult` 和 post-compact 消息顺序；`compact_boundary`、summary、`messagesToKeep`、attachments / hooks 共同组成压缩后的新会话起点；session memory compaction 在控制流上是优先尝试、失败可回退的快速路径；远端模式也显式为 compaction 中的暂态断连提供了容错。
+Claude Code 当前仓库里的 `agent team`，本质上不是 leader 临时维护的一组并行 worker，而是一套本地 team runtime。`TeamCreateTool` 先把 team config、共享 task list 和 leader 控制面 bootstrap 出来；`spawnTeammate()` 再把不同 backend 的执行体接入统一身份模型；共享 task list 与结构化 mailbox 共同承担团队协议；每个会话里的 `AppState.teamContext` 则把这些共享事实装配成当前运行态。
 
-需要控制强度的部分同样明确。第一，`microcompact` 在不同工具结果上的具体替换策略、以及与缓存联动的细节，这一轮没有展开到对应实现文件，只能确认它在传统 compact 前执行，不能进一步写成已证实事实。第二，传统 compact 的摘要质量控制、`formatCompactSummary()` 的完整裁剪规则，以及服务端 compaction API 内部实现，当前 checkout 没有直接证据。第三，关于“session memory 主要用于前移摘要成本”这一点，源码没有直接设计宣言；这里依据的是控制流和回退顺序，因此应理解为高可信推断，而不是作者明示结论。
+这套实现真正关键的地方，不是“可以同时开几个 agent”，而是 Claude Code 把多成员协作做成了一套可恢复、可跨 session、可跨 backend 共享的本地协议系统。就当前 checkout 的证据边界而言，in-process teammate 已经直接证明 team 成员可以在 idle 后继续存活并主动消费团队协议；process teammate 则已明确共享同一份 team roster、task list 和 mailbox，并通过动态身份与 team file 在新会话中恢复 `teamContext`。超出这个边界的产品设计动机不宜写死，但仅就实现结构而言，`agent team` 已经明显不是 subagent 的变体。

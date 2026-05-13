@@ -1,69 +1,69 @@
-# Claude Code 如何把工具调用编码成 query loop 的协议闭环
+# Claude Code 如何把工具调用实现成 query loop 的续跑协议
 
-`tool-protocol` 在这个仓库里要解决的，不是“模型支不支持调工具”，而是 assistant 一旦已经产出 `tool_use`，主循环怎样把这件事升级成一项必须兑现的协议义务。对 Claude Code 来说，工具调用不是挂在推理旁边的附属能力，而是 query loop 是否继续下一轮的组成条件。只要某个 `tool_use` 已经出现，后面就必须发生执行、结果回填、消息整形，以及在失败、中断、压缩、恢复之后仍然维持合法 pairing；否则下一次请求就可能因为消息结构不合法而直接被 API 拒绝。
+`tool-protocol` 在这个仓库里不是工具清单，也不是“Claude API 里有 `tool_use` / `tool_result` 两种 block”的语法说明。它真正解决的问题是：assistant 一旦在本轮消息里发出了 `tool_use`，Claude Code 就必须把这次行动执行完，或者至少把它补成一个可继续推理的结果位置，否则 query loop 既不知道这一轮是否已经结束，也无法把下一轮上下文组织成合法历史。
 
-当前 checkout 能直接确认，Claude Code 通过一条稳定的外层骨架实现这件事：流式接收 assistant 输出时，本地先登记本轮产生了哪些 `tool_use`；执行层无论内部怎么并发、串行、流式或 fallback，最终都要吐回带 `tool_use_id` 的结果消息；这些结果再经过归一化、预算治理和压缩后进入下一轮上下文；如果任何一段链路断了，系统会主动补 synthetic `tool_result` 或移除非法残片，把协议修补回可递归的形状。这篇文章解释的就是这条 `tool_use -> execution -> tool_result -> next turn` 闭环，在当前仓库里究竟如何成立。
+所以，这里的核心实现不是“调用工具”，而是把工具调用编码成一条不能断的闭环：`tool_use -> execution -> tool_result -> next turn`。这条闭环有三个硬约束。第一，是否续跑不能依赖模型声称自己停在什么原因上，而要依赖本地已经看到哪些待结清的 `tool_use`。第二，执行层可以有串行、并行、流式、fallback 等不同内部形态，但对主循环只能暴露一种统一回执，也就是带 `tool_use_id` 的结果消息。第三，结果内容可以被替换、缩减、落盘甚至清空，但这次工具调用在历史里的配对位置不能丢，因为下一轮是否还能成立，取决于这根配对骨架还在不在。
 
-## 1. 主循环续跑的依据不是 `stop_reason`，而是本地登记出来的 `tool_use` 债务
+从当前 checkout 能直接确认的实现来看，Claude Code 把这件事分成六个连续层次：主循环先登记“协议债务”，执行层再把不同来源的工具统一跑成结果，query loop 只把规范化后的 user 侧观察带进下一轮，随后再补齐缺失回执、治理过大结果、在 compact / resume 后重建同一批 replacement 决策。正文要解释的，就是这六层如何连成一个协议，而不是单看任何一个工具是否跑成功。
 
-`src/query.ts` 明确写着 `stop_reason === 'tool_use'` 是 unreliable。真正驱动 query loop 继续的，不是服务端返回了什么停止原因，而是流式消费 assistant 输出时，本地是否已经收到任何 `tool_use` block。代码在流式循环里把这些 block 立即收进 `toolUseBlocks`，并把 `needsFollowUp` 设成 true；只要这个状态成立，当前轮就不能在 assistant 输出后直接结束，而必须进入工具执行阶段 ([`src/query.ts:554`](/Users/leocham/Documents/code/claude-code/src/query.ts#L554), [`src/query.ts:557`](/Users/leocham/Documents/code/claude-code/src/query.ts#L557), [`src/query.ts:833`](/Users/leocham/Documents/code/claude-code/src/query.ts#L833))。
+## 1. 主循环先判断有没有未结清的 `tool_use`，而不是相信 `stop_reason`
 
-这个设计的关键，在于它把“是否还欠着工具调用”变成了本地状态机问题，而不是依赖服务端某个单独字段是否可靠。assistant 只要说出了 `tool_use`，Claude Code 记录下来的就不再是“模型似乎想调用工具”，而是“这一轮已经生成了一批必须有后继结果的调用”。后面执行成功、执行失败、用户打断，甚至模型 fallback，都只是决定系统最后补回来的是正常结果还是错误结果，不会改变这批调用已经进入协议债务的事实。
+Claude Code 在 `src/query.ts` 里直接把 `stop_reason === 'tool_use'` 标成不可靠。真正驱动 query loop 继续的，是流式接收 assistant 输出时本地累计出的 `toolUseBlocks` 和 `needsFollowUp`。只要 assistant message 里出现了至少一个 `tool_use` block，本轮就被视为还没结束，后面必须进入执行层；如果流结束后这两个本地状态都没有形成，query loop 才能按普通回答收束。
 
-这也解释了 fallback 为什么不是简单重试。无论是 streaming fallback 还是 model fallback，代码都会清空旧 attempt 内已经积累的 `assistantMessages`、`toolResults`、`toolUseBlocks` 和 `needsFollowUp`，并丢弃旧的 `StreamingToolExecutor`，避免上一轮尝试里产生的 `tool_use_id` 和结果残留到新尝试里，形成孤儿结果或重复 pairing ([`src/query.ts:635`](/Users/leocham/Documents/code/claude-code/src/query.ts#L635), [`src/query.ts:726`](/Users/leocham/Documents/code/claude-code/src/query.ts#L726), [`src/query.ts:892`](/Users/leocham/Documents/code/claude-code/src/query.ts#L892))。因此 Claude Code 真正维护的是“当前 attempt 内的工具协议必须自洽”，而不是无条件继承任意失败尝试里产生过的调用痕迹。
+这意味着 `tool_use` 在这里不是普通内容块，而是一种待结清的协议债务。Claude Code 不把“模型说自己该停了”当成结束条件，而把“本地已经看见哪些行动请求还没回执”当成结束条件。这样做的意义在于，续跑判断被收归到本地可验证状态，而不是交给服务端停止原因这个不稳定信号。
 
-## 2. 执行层可以多态，但对 query loop 只能暴露同一种结果协议
+fallback 也围绕这个原则组织。无论是 streaming fallback 还是 model fallback，query loop 都会清空当前 attempt 里暂存的 `assistantMessages`、`toolResults`、`toolUseBlocks` 和 `needsFollowUp`，并丢弃旧的 `StreamingToolExecutor`。它要防的不是单纯“重复跑一次工具”，而是旧 attempt 里已经产生的半成品 `tool_result`、旧 `tool_use_id` 或不再合法的 thinking block 混进新 attempt，导致下一次请求出现孤儿结果、重复 pairing 或签名失配。这里守住的是“每次 attempt 的协议闭环必须自洽”。
 
-进入执行阶段后，Claude Code 允许内部实现有明显分层。非流式路径会在 assistant 输出完成后批量执行 `toolUseBlocks`；流式路径则更早创建 `StreamingToolExecutor`，让新到达的 `tool_use` 在 assistant 还没说完时就开始进入执行队列 ([`src/query.ts:564`](/Users/leocham/Documents/code/claude-code/src/query.ts#L564), [`src/query.ts:1369`](/Users/leocham/Documents/code/claude-code/src/query.ts#L1369))。`StreamingToolExecutor` 再根据工具的 `isConcurrencySafe` 决定是否并发执行，并在某些并行 Bash 失败时通过 sibling abort 中止同批相关工具，防止一组隐含依赖继续跑下去 ([`src/services/tools/StreamingToolExecutor.ts:33`](/Users/leocham/Documents/code/claude-code/src/services/tools/StreamingToolExecutor.ts#L33), [`src/services/tools/StreamingToolExecutor.ts:107`](/Users/leocham/Documents/code/claude-code/src/services/tools/StreamingToolExecutor.ts#L107), [`src/services/tools/StreamingToolExecutor.ts:287`](/Users/leocham/Documents/code/claude-code/src/services/tools/StreamingToolExecutor.ts#L287))。
+## 2. 执行层内部可以分叉，但对 query loop 只暴露一个回执出口
 
-但这些差异都被压在执行适配层里。对外统一的执行出口仍然是 `runToolUse()`：它先从当前可见工具池里找工具，兼容旧 alias，然后处理 abort、输入校验、值校验、权限检查、MCP 元信息和异常封装，最后向 query loop 返回的必须是带 `tool_use_id` 的消息更新 ([`src/services/tools/toolExecution.ts:333`](/Users/leocham/Documents/code/claude-code/src/services/tools/toolExecution.ts#L333), [`src/services/tools/toolExecution.ts:402`](/Users/leocham/Documents/code/claude-code/src/services/tools/toolExecution.ts#L402), [`src/services/tools/toolExecution.ts:438`](/Users/leocham/Documents/code/claude-code/src/services/tools/toolExecution.ts#L438))。这意味着 query loop 并不需要理解具体是哪类工具在运行，它只需要消费满足协议形状的结果消息。
+一旦主循环认定本轮必须续跑，执行层内部其实可以有不同策略。开启 streaming tool execution 时，`StreamingToolExecutor` 会在 assistant 还没输出完时就把新到达的 `tool_use` 加入队列，并依据工具自己的 `isConcurrencySafe` 决定并行还是独占执行。不开启时，query loop 会等 assistant 输出结束，再把这一轮累计的 `toolUseBlocks` 一次性交给 `runTools()`。
 
-内建工具和 MCP 工具在这层外部协议上共享同一条闭环。直接证据是工具先通过 `assembleToolPool()` 合池，再由 `runToolUse()` 从当前可见工具集中统一查找并执行 ([`src/tools.ts:345`](/Users/leocham/Documents/code/claude-code/src/tools.ts#L345), [`src/services/tools/toolExecution.ts:297`](/Users/leocham/Documents/code/claude-code/src/services/tools/toolExecution.ts#L297))。deferred tools 在本 topic 下也更像是“schema 什么时候暴露给模型”的问题，而不是 query loop 外层另起一条协议：`claude.ts` 会在启用 tool search 时仅保留已发现的 deferred tools，而 `buildSchemaNotSentHint()` 则把某些参数校验失败解释成“这个工具的 schema 还没进入 prompt，所以模型把类型化参数生错了” ([`src/services/api/claude.ts:1152`](/Users/leocham/Documents/code/claude-code/src/services/api/claude.ts#L1152), [`src/services/tools/toolExecution.ts:573`](/Users/leocham/Documents/code/claude-code/src/services/tools/toolExecution.ts#L573), [`src/tools/ToolSearchTool/prompt.ts:62`](/Users/leocham/Documents/code/claude-code/src/tools/ToolSearchTool/prompt.ts#L62))。基于当前证据，最多只能稳妥写到这里；更完整的 deferred tool 跨轮发现与恢复链路仍属于本 topic 的证据边界之外。
+但这些分叉都被压在执行层内部，对外仍然收敛到同一个出口：`runToolUse()`。它先按当前对模型可见的工具池查找工具，必要时兼容旧 alias，然后沿同一条路径处理未知工具、schema 校验失败、值校验失败、权限拒绝、执行异常和 abort。无论底层是 built-in tool 还是 MCP tool，到了这层都会被包装成带 `tool_use_id` 的结果消息往外送。
 
-## 3. 执行期事件不会原样回流，只有被整形成 user 侧观察的结果才能进入下一轮
+因此，在 `tool-protocol` 这个主题里，built-in 和 MCP 的关键差异不在 query loop 外层。`assembleToolPool()` 先把它们放进同一个工具池，`runToolUse()` 再从当前可见工具集合里统一查找和执行。对主循环而言，真正重要的问题不是“它来自哪类工具”，而是“它最后有没有被做成一条可以回灌给下一轮的结果消息”。
 
-Claude Code 没有把“执行层里发生的所有消息”直接当成下一轮 prompt 的一部分。`streamedCheckPermissionsAndCallTool()` 会把 progress 和最终结果塞进同一条异步流，`StreamingToolExecutor` 也会把 progress 单独存在 `pendingProgress`，这样 UI 和 transcript 可以尽快看到工具进度 ([`src/services/tools/toolExecution.ts:489`](/Users/leocham/Documents/code/claude-code/src/services/tools/toolExecution.ts#L489), [`src/services/tools/StreamingToolExecutor.ts:365`](/Users/leocham/Documents/code/claude-code/src/services/tools/StreamingToolExecutor.ts#L365))。但是 query loop 在接这些更新时，并不是不加区分地全量累积，而是先经过 `normalizeMessagesForAPI([update.message])`，只把仍然被规范化成 user 消息的内容累计进 `toolResults` ([`src/query.ts:1395`](/Users/leocham/Documents/code/claude-code/src/query.ts#L1395))。
+deferred tools 需要更克制地表述。当前 checkout 能直接确认的，是它们主要在“schema 什么时候暴露给模型”这一层与普通工具不同，而不是在 query loop 外层另起一条独立闭环。`isDeferredTool()` 会把 MCP 工具和 `shouldDefer: true` 的工具归入 deferred 集合；`claude.ts` 只会把已发现的 deferred tools 放进本轮发送给模型的工具列表；`buildSchemaNotSentHint()` 也明确把常见失败解释成“schema 没发进 prompt，模型按字符串生成参数，客户端 parser 拒绝”。所以更稳妥的结论是：deferred tools 的直接差异主要落在 schema 暴露与工具可见性层，执行出口仍复用同一个 `tool_use -> tool_result` 协议。
 
-`normalizeMessagesForAPI()` 在这个阶段会过滤 progress，因此执行期“本地可观察事件”和“模型下一轮真正可见的观察输入”不是同一回事 ([`src/utils/messages.ts:2047`](/Users/leocham/Documents/code/claude-code/src/utils/messages.ts#L2047))。这一步非常关键，因为它在执行层和 query loop 之间插入了一层协议膜：执行器内部可以产生进度、局部状态、UI 事件，甚至 attachment，但真正递归进入下一轮的，只能是整理后的 user 侧观察消息。
+## 3. 执行层会产出很多事件，但只有规范化后的结果观察才能进入下一轮
 
-等这一轮工具执行结束时，下一轮递归拿到的状态是 `messagesForQuery + assistantMessages + toolResults`，而不是“assistant 输出加所有执行日志” ([`src/query.ts:1716`](/Users/leocham/Documents/code/claude-code/src/query.ts#L1716))。因此 `tool_result` 在 Claude Code 里并不是工具实现层的副产品，而是执行层被允许穿过协议膜、重新返回主循环的那一种标准观察对象。
+Claude Code 没有把执行器里产生的所有东西都直接塞回模型。执行层一边产生 progress，一边产生最终结果；`StreamingToolExecutor` 会把 progress 单独缓存并优先向外 yield，让 UI 或 transcript 能及时看到“工具正在执行”。但 query loop 在真正构造下一轮输入时，会把这些更新先送过 `normalizeMessagesForAPI()`，然后只把其中仍然是 `user` 的消息累计进 `toolResults`。progress 会在这个规范化阶段被过滤掉。
 
-## 4. `tool_result` 必须先闭合 assistant 的行动请求，其他观察输入只能排在后面
+这一步其实是在把“执行事件流”与“协议观察流”拆开。前者服务于交互体验，后者才服务于下一轮推理。只有已经被整理成 user 侧观察的内容，才算这次工具调用对 assistant 的正式回执；中间态虽然会被展示，但不自动进入下一轮 prompt。
 
-Claude Code 不只是要求工具执行后要有结果消息，它还要求这些结果消息在顺序上先闭合 assistant 的行动请求，然后别的观察才能追加进来。`src/query.ts` 在工具执行完成后，才开始注入 attachment、task notification、memory prefetch 和 skill discovery；而且源码直接注明，如果把 `tool_result` 和普通 user message 交错，API 会报错 ([`src/query.ts:1536`](/Users/leocham/Documents/code/claude-code/src/query.ts#L1536), [`src/query.ts:1580`](/Users/leocham/Documents/code/claude-code/src/query.ts#L1580), [`src/query.ts:1611`](/Users/leocham/Documents/code/claude-code/src/query.ts#L1611), [`src/query.ts:1626`](/Users/leocham/Documents/code/claude-code/src/query.ts#L1626))。
+这也是为什么 Claude Code 能同时支持流式工具执行和稳定的 query loop 协议。流式执行负责尽早启动工具、尽早回显进度；规范化边界负责把这些杂乱事件收束成下一轮真正可消费的结果消息。二者不是一回事，混在一起就会破坏协议边界。
 
-这说明对 Claude Code 而言，`tool_result` 不是普通补充信息，而是 assistant 这轮行动请求的第一批后继消息。attachment、记忆预取和 skill discovery 确实也会进入下一轮上下文，但它们不是闭合 `tool_use` 的协议对象；它们只是排在闭环之后的额外观察。把这个顺序约束前置到 query loop 内部，有两个结果。
+## 4. `tool_result` 必须先把 pairing 闭合，其他观察输入才能排在后面
 
-第一，主循环在准备下一轮时不需要重新猜哪些 user 消息是工具配对、哪些只是补充上下文，因为 toolResults 在进入递归前已经被排成了合法顺序。第二，Claude Code 把“保持 assistant 行动和观察结果之间的邻接关系”做成了 query loop 的内部约束，而不是等 API 报错后再被动修补。
+工具执行结束后，query loop 不会立刻随意追加别的 user 消息。代码里直接写明：如果把常规 user message 与 `tool_result` 交错，API 会报错。因此 Claude Code 先把这批工具调用全部执行完、回灌完，再统一追加 attachments、task notifications、memory prefetch 和 skill discovery。
 
-## 5. 协议完整性高于执行成败，所以几乎每条失败路径都会补 synthetic `tool_result`
+这个顺序约束说明，`tool_result` 在实现里不是普通 user 输入的一种可有可无变体，而是 assistant 本轮行动请求的法定回执。其他观察信息当然也能进入下一轮，但它们不承担“给某个 `tool_use` 配对”的责任，所以只能排在 pairing 闭合之后。
 
-Claude Code 最值得注意的地方，不是成功执行时怎么回结果，而是它把绝大多数失败场景都改写成了“仍然产出合法的 `tool_result`”。第一层兜底出现在工具查找入口：`runToolUse()` 找不到工具时直接返回 error `tool_result`，`StreamingToolExecutor.addTool()` 遇到未知工具也会立刻合成同类结果，而不是把错误留在执行器外层 ([`src/services/tools/toolExecution.ts:368`](/Users/leocham/Documents/code/claude-code/src/services/tools/toolExecution.ts#L368), [`src/services/tools/StreamingToolExecutor.ts:68`](/Users/leocham/Documents/code/claude-code/src/services/tools/StreamingToolExecutor.ts#L68))。
+这种组织方式的意义不只是避免 API 报错，而是把下游顺序约束提前固化成主循环结构。Claude Code 先保证“这次行动已经有结果位置”，再追加“还有哪些额外观察值得下一轮知道”。这样，后面的 budget、microcompact、resume 都能围绕一个稳定顺序工作，而不是面对一段已经被交错污染的历史。
 
-第二层兜底出现在真正执行前。`checkPermissionsAndCallTool()` 先做 Zod 输入校验，再做工具自己的值校验；无论是类型错、值非法，还是 deferred schema 未发送导致的本地 parser 拒绝，返回形状都仍然是带 `tool_use_id` 的 error `tool_result` ([`src/services/tools/toolExecution.ts:573`](/Users/leocham/Documents/code/claude-code/src/services/tools/toolExecution.ts#L573), [`src/services/tools/toolExecution.ts:618`](/Users/leocham/Documents/code/claude-code/src/services/tools/toolExecution.ts#L618))。如果 query 在调用前就已经 abort，`runToolUse()` 也会生成对应的停止结果；真正执行过程中抛出的异常，则在 catch 里统一封装成错误结果 ([`src/services/tools/toolExecution.ts:405`](/Users/leocham/Documents/code/claude-code/src/services/tools/toolExecution.ts#L405), [`src/services/tools/toolExecution.ts:438`](/Users/leocham/Documents/code/claude-code/src/services/tools/toolExecution.ts#L438))。
+## 5. 协议完整性高于执行成败，所以失败路径也必须产出 `tool_result`
 
-第三层兜底落在流式并发边界。`StreamingToolExecutor` 不只是等待 generator 正常结束；它会持续检查当前工具是否因为 sibling error、用户中断或 streaming fallback 而失去继续执行资格。一旦失去资格，就为尚未完成的调用合成 synthetic error result，而不是让这些调用在消息层静默蒸发 ([`src/services/tools/StreamingToolExecutor.ts:139`](/Users/leocham/Documents/code/claude-code/src/services/tools/StreamingToolExecutor.ts#L139), [`src/services/tools/StreamingToolExecutor.ts:143`](/Users/leocham/Documents/code/claude-code/src/services/tools/StreamingToolExecutor.ts#L143))。这里反映出的策略很清楚：取消、拒绝和 fallback 在协议层面都不是“没有结果”，而是“结果是一个错误型观察”。
+Claude Code 真正守的不是“工具尽量跑成功”，而是“assistant 已经发出的 `tool_use` 不能失去后继消息”。如果工具不存在，`runToolUse()` 和 `StreamingToolExecutor.addTool()` 都会立即生成 error `tool_result`。如果输入 schema 校验失败、工具自己的值校验失败、执行前就已 abort，或者执行过程中抛异常，执行层也不会把错误留在内部，而是产出带 `tool_use_id` 的错误回执。
 
-第四层兜底发生在真正发 API 之前。`ensureToolResultPairing()` 会扫描消息序列，为缺少结果的 `tool_use` 补 synthetic placeholder，移除没有前驱 assistant 的孤儿 `tool_result`，处理重复 ID，并在必要时补一个占位 user message 维持合法的 role alternation ([`src/utils/messages.ts:5133`](/Users/leocham/Documents/code/claude-code/src/utils/messages.ts#L5133))。`claude.ts` 在 API 前统一调用它，说明即便执行链路前面已经尽量守住闭环，恢复、压缩或历史残缺仍可能把消息结构搞坏，所以最终提交前还要做一次协议修补 ([`src/services/api/claude.ts:1300`](/Users/leocham/Documents/code/claude-code/src/services/api/claude.ts#L1300))。
+流式执行进一步把“没来得及正常跑完”也纳入协议修补范围。`StreamingToolExecutor` 在 sibling error、用户中断或 streaming fallback 时，会为相关工具调用补 synthetic error message。这里的含义是：失败不会撤销已经发生过的 `tool_use`，失败只会改变这次行动回执的内容，从成功结果改成错误结果。
 
-把这几层放在一起看，Claude Code 真正守护的不是“工具最好别报错”，而是“assistant 既然说出了 `tool_use`，主循环就必须还能找到与之配对的后继结果消息”。执行成功只是其中一种闭合方式，错误结果、拒绝结果和占位结果也是闭合方式。
+最后一道守门发生在 API 调用前。`ensureToolResultPairing()` 会再次扫描整段历史：给缺失结果的 `tool_use` 补 synthetic `tool_result`，删除找不到前置 assistant 的孤儿结果，处理重复 `tool_use_id`，必要时还会插入占位 user message，维持合法的 role alternation。Claude Code 因而不是假设上游永远正确，而是把“发送给 API 的历史必须是合法闭环”做成提交前校验。协议完整性被放在执行成败之上。
 
-## 6. 结果内容可以被替换和清理，但 `tool_use_id` 这根协议骨架必须一直保留
+## 6. 结果内容可以被治理，但治理动作始终围绕 `tool_use_id` 保留回执骨架
 
-一旦 `tool_result` 被当成 query loop 的协议对象，它就不能只存在于工具刚跑完的瞬间。Claude Code 还要让它穿过大结果落盘、message-level budget、microcompact 和 resume，因此系统把“这条结果是否还存在”和“它的内容以什么形式存在”拆成了两件事。
+一条 `tool_result` 在 Claude Code 里不是一次性文本，而是后续还要穿过大结果持久化、message-level budget、microcompact 和 resume 的协议对象。所以代码刻意把两件事拆开处理：一件事是“这次结果的正文长什么样”，另一件事是“它是不是某次 `tool_use` 的有效回执”。前者可以改，后者不能丢。
 
-第一层治理发生在单个工具结果刚产生时。`maybePersistLargeToolResult()` 会先处理空结果和超大结果：空结果会被替换成一段最小文本，避免 prompt 尾部出现空 `tool_result` 触发模型异常停机；超大结果则被持久化到磁盘，再把消息内容替换成 preview 加引用形式 ([`src/utils/toolResultStorage.ts:280`](/Users/leocham/Documents/code/claude-code/src/utils/toolResultStorage.ts#L280), [`src/utils/toolResultStorage.ts:315`](/Users/leocham/Documents/code/claude-code/src/utils/toolResultStorage.ts#L315))。这里被替换的是内容载荷，不是 `tool_use_id` 对应的结果身份。
+第一层治理发生在单个结果刚形成时。过大结果会通过 `persistToolResult()` 落盘，然后用 preview 与引用形式替换原内容；空结果也会被改写成简短提示，避免 prompt 尾部出现空 `tool_result`。这里改变的是内容载荷，不是它与 `tool_use_id` 的配对关系。
 
-第二层治理发生在 query 发起前。`applyToolResultBudget()` 会对历史消息里的工具结果执行 aggregate budget，并把新的 replacement decision 记进 transcript；后续轮次再遇到同一个 `tool_use_id` 时，会复用之前已经冻结的替换结果，而不是重新决定一次 ([`src/query.ts:372`](/Users/leocham/Documents/code/claude-code/src/query.ts#L372), [`src/utils/toolResultStorage.ts:924`](/Users/leocham/Documents/code/claude-code/src/utils/toolResultStorage.ts#L924), [`src/utils/sessionStorage.ts:1494`](/Users/leocham/Documents/code/claude-code/src/utils/sessionStorage.ts#L1494))。这意味着预算治理压缩的是内容表示，不是结果是否仍然属于对那次 `tool_use` 的合法回应。
+第二层治理发生在 query loop 进入 API 之前。`applyToolResultBudget()` 会对聚合后的结果消息执行 message-level budget 控制，并把新产生的 replacement 决策通过 `recordContentReplacement()` 记入 transcript。这里不是简单“太长就截断”，而是冻结这条 `tool_use_id` 未来应该以什么 replacement 形式出现，保证后续轮次重复使用同样的替代内容，维持 prompt 前缀稳定。
 
-第三层治理发生在更旧的历史结果上。cached microcompact 会按 `tool_use_id` 收集可删结果，生成发给 API 的 `cache_edits`；time-based microcompact 则直接把本地 `tool_result.content` 改成 `[Old tool result content cleared]` ([`src/services/compact/microCompact.ts:298`](/Users/leocham/Documents/code/claude-code/src/services/compact/microCompact.ts#L298), [`src/services/compact/microCompact.ts:472`](/Users/leocham/Documents/code/claude-code/src/services/compact/microCompact.ts#L472))。实现手段不同，但两条路径都把 `tool_use_id` 当成稳定锚点，只裁内容，不裁 pairing。
+第三层治理是 microcompact。cached microcompact 不改本地消息正文，而是在 API 层按 `tool_use_id` 生成 `cache_edits`；time-based microcompact 则直接把旧 `tool_result.content` 改成 `[Old tool result content cleared]`。两条路径一个偏向保留缓存前缀，一个偏向在缓存已冷时直接删正文，但共同点都很明显：删减的是结果内容，不是结果位置，更不是这条 `tool_use` 曾经发生过的事实。
 
-恢复逻辑延续的也是这个原则。`reconstructContentReplacementState()` 会从 transcript 里的 replacement records 重建 `replacements` 和 `seenIds`，保证 resume 后继续沿用先前对同一批 `tool_use_id` 做过的替换决策；`sessionRestore.ts` 还会在 fork-session 场景补写这些 replacement 记录，避免恢复时把原本已替换过的结果重新当成未处理原文 ([`src/utils/toolResultStorage.ts:944`](/Users/leocham/Documents/code/claude-code/src/utils/toolResultStorage.ts#L944), [`src/utils/sessionRestore.ts:448`](/Users/leocham/Documents/code/claude-code/src/utils/sessionRestore.ts#L448))。因此 Claude Code 允许 `tool_result` 的内容在多轮中不断变形，但不允许这条结果失去“它对应哪次 `tool_use`”这个协议身份。
+恢复逻辑延续的也是同一个原则。`reconstructContentReplacementState()` 会从 transcript 里的 replacement records 重建哪些 `tool_use_id` 已被替换、替换成什么内容；`sessionRestore.ts` 在 fork-session 情况下还会补写这些 records，避免恢复后把原本已经降级过的结果重新当作完整正文发送。当前证据足够支持“客户端会重建并沿用 replacement 决策”，但不足以把服务端 cache-edit 内部命中机制写成已确认事实，这个边界必须保留。
 
-## 7. 应怎样概念化这套实现，以及当前证据边界在哪里
+## 7. 这套实现可以被概括成循环式工具推理，但主题边界必须收住
 
-基于当前仓库能直接确认的结构，可以把 Claude Code 的工具协议理解成一种“assistant 先提出行动，系统执行并返回观察，再带着观察进入下一轮推理”的循环式工具推理闭环。这个概括来自 query loop 的状态组织、对 `tool_result` pairing 的硬性要求，以及对失败路径的系统性修补；它说明工具调用在这里已经是主循环协议的一部分，而不是单纯的扩展能力。
+如果只看结构，Claude Code 的 `tool-protocol` 很明显呈现出一种循环式工具推理：assistant 先发出行动请求，执行层把行动转成观察，query loop 再把观察带进下一轮继续推理。这个概括来自本地 `tool_use` 登记、统一执行出口、`tool_result` pairing 修补，以及对失败路径和压缩路径的一整套闭环维护。
 
-但表述强度也需要控制。当前 checkout 没有显式声明某个名为 CodeAct 的框架，因此这里只能说它呈现出明显的 CodeAct-like 结构，不能写成仓库明确实现了某个被命名的框架。对 deferred tools 也是同样的边界：直接证据足以支持“它们在外层闭环上没有出现独立分叉，差异主要落在 schema 暴露层”，但还不足以把跨轮发现、compact 保留和恢复行为写成已被完全验证的机制。
+但这里的表述强度需要受控。当前仓库并没有显式声明自己实现了某个名为 CodeAct 的框架，所以更合适的写法只是说它呈现出 CodeAct-like 的“先行动、再观察、再续跑”结构，而不是把这种结构类比写成仓库已确认采用的框架结论。
 
-所以，`tool-protocol` 在这个仓库里最准确的理解是：Claude Code 用 `tool_use_id` 把 assistant 的行动请求、执行层返回的观察、消息归一化、错误补全、结果治理和恢复逻辑钉成了一条连续的协议骨架。工具可以失败，结果可以替换，旧内容可以被清掉，历史可以被恢复，但只要这条骨架还在，query loop 就能继续工作；一旦骨架断掉，工具调用就不再是可递归的主循环协议，而只剩下一段会把下一次请求拖垮的残缺历史。
+同样，本文也不应越界写成 deferred tools 的完整发现机制说明，或 cached microcompact 的服务端实现分析。当前 topic 能稳定成立的主结论只有一个：Claude Code 把工具调用实现成 query loop 的主协议，不是因为它会调很多工具，而是因为 assistant 一旦发出 `tool_use`，系统就必须在历史里保住一个与之配对的结果位置。工具可以失败，结果内容可以被 preview、清空、替换和恢复，但 `tool_use_id` 所代表的回执骨架必须一直存在；只有这样，`tool_use -> execution -> tool_result -> next turn` 这条闭环才不会在失败、压缩和恢复过程中断开。

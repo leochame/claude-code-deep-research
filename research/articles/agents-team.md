@@ -1,105 +1,71 @@
-# Claude Code 的 Agent Team，如何被实现成一套本地 team runtime
+# Claude Code 如何把多个 agent 组装成一套本地 team runtime
 
-先说明证据边界。本文以当前 checkout 中可直接确认的仓库证据为主，并与 [research/evidence/agents-team.md](/Users/leocham/Documents/code/claude-code/research/evidence/agents-team.md) 保持一致。源码侧可以直接确认 team config、shared task list、mailbox、teammate backend 和 `AppState.teamContext` 这些部件如何落地；“文档侧”这里不引用仓库外站，而只引用当前仓库随功能分发的用户提示文案，例如 `TeamCreateTool`、`SendMessageTool` 和 bundled skill 的说明文字。它们不足以证明完整产品语义，但足以证明当前仓库自己怎样定义 `team`、`teammate` 和 `subagent` 的边界。凡是只靠结构提炼出的设计理由，下文都只按高可信推断来写。
+先说明证据边界。本文只依据当前 checkout 中可以直接确认的仓库实现写作，并与 `research/evidence/agents-team.md` 保持一致。当前能够直接确认的事实包括：`TeamCreateTool` 会同时写入 team config、初始化共享 task list，并在 leader 会话里建立 `AppState.teamContext`；`spawnTeammate()` 会先生成统一 teammate identity，再把成员落到不同 backend；共享 task list 与 mailbox 都是带锁的本地文件协议；process teammate 会依赖 CLI 注入的动态身份恢复 `teamContext`，in-process teammate 则依赖 `AsyncLocalStorage` 隔离自己的运行态。本文会把这些直接证据写成主线；凡是源码没有直接写出设计理由、只能从结构与边界提炼出来的部分，都会控制表述强度。另一个必须单独说明的边界是：当前 checkout 能直接证明 in-process teammate 存在 idle 循环、会处理 mailbox 并自主 claim 任务，但不能把这套循环细节逐项外推到所有 pane backend。
 
-本文只回答一个问题：Claude Code 里的 `agent team`，到底是不是“leader 多开几个 subagent”的调度技巧，还是一套把多个独立执行体持续组织起来的本地协作 runtime。当前仓库给出的答案明显偏向后者。可见文案把 teammate 定义成带直接通信、共享任务池和并行协作能力的成员；源码则把这条边界落实成 team config、共享 task list、mailbox、teammate 启动链和每个会话自己的 `teamContext`。因此，`team != subagent` 不是措辞差异，而是由运行时结构决定的实现事实。
+本文只回答一个问题：Claude Code 里的 `agent team`，究竟是不是 leader 临时维护的一层协作抽象。就当前仓库的实现看，更准确的答案是，它是一套以本地磁盘状态、会话内 `AppState` 与 mailbox 消息流共同成立的 team runtime。team 并不是“多开几个 agent”这么简单；它需要先有 team roster，随后让每个成员拿到统一身份，再让这些成员通过共享 task list 和结构化 mailbox 协作，最后由各自会话中的 `teamContext` 把本地状态装配成当前运行态。只有这几层同时存在，Claude Code 才把这些执行体视为一个 team。
 
-## 1. 文案侧和源码侧都在把 team 从 subagent 里拆出来
+## 1. TeamCreate 做的不是命名，而是初始化整个 team runtime
 
-当前 checkout 里最直接的文案证据，来自面向模型的内置使用说明。`src/tools/TeamCreateTool/prompt.ts` 把 team workflow 讲得很具体：创建 team 时同时创建 team file 和 task list；之后通过 `Agent` 工具带 `team_name` 与 `name` 去 spawn teammate；成员完成一轮后会进入 idle 并自动通知；团队关闭要通过 `shutdown_request` 协议消息完成。这套定义的核心不是“再叫出几个 worker”，而是“让多个成员围绕共享 task list 与自动消息投递长期协作”。同一个 prompt 还直接写出“Team = TaskList”，并要求 teammate 周期性查看共享任务池、认领任务、更新状态。
+`src/tools/TeamCreateTool/TeamCreateTool.ts` 的关键动作不是“生成一个 team_name”，而是一次性建立后续协作依赖的公共基础设施。
 
-`src/tools/SendMessageTool/prompt.ts` 又把通信边界钉得更死。它明确说明普通文本输出不会被其他 agent 看见；要与 teammate 通信，必须显式调用消息工具；消息会在接收方下一轮自动投递。这里的重点不是某个具体 API 名，而是系统把“成员间通信”做成了一条专门协议路径，而不是默认依附在 caller 和 worker 之间的结果回传上。
+第一层基础设施是 team config。创建时，`TeamCreateTool` 会先生成确定性的 `leadAgentId`，再把 `team_name`、`leadSessionId` 和 leader 自身的成员记录写入 `getTeamFilePath(finalTeamName)` 指向的 team file。`src/utils/swarm/teamHelpers.ts` 进一步说明，这不是一份静态配置，而是 team 的本地运行时注册表。`TeamFile` 里不仅有成员名单，还有 `hiddenPaneIds`、`teamAllowedPaths`、成员的 `backendType`、`isActive`、`mode`、`worktreePath` 等运行时元数据；`setMemberActive`、`setMemberMode`、`removeTeammateFromTeamFile`、`cleanupSessionTeams`、`cleanupTeamDirectories` 这些操作则表明，team 在实现上有明确的生命周期管理，而不是 UI 上顺手挂出的临时分组。
 
-仓库里的 bundled guidance 也在重复这条边界。`src/skills/bundled/skillify.ts` 把 `Teammate` 描述成“true parallelism and inter-agent communication”，而把 `Task agent` 单列为 straightforward subagents。它不是正式产品文档，但它确实表明当前仓库自己向模型暴露的能力分类里，teammate 与 subagent 已经不是同一种东西的不同包装。
+第二层基础设施是共享 task list。创建 team 时，系统会先 `resetTaskList(sanitizeName(finalTeamName))`，随后调用 `setLeaderTeamName(...)`。这一步的意义来自 `src/utils/tasks.ts` 中的 `getTaskListId()`。它把任务目录的解析优先级明确写成一条统一链路：显式 task list id 优先，其次是 in-process teammate 的 team name，再其次是 process teammate 的 team name，再之后才是 leader 在 TeamCreate 时登记的 `leaderTeamName`，最后才回退到 session id。这个优先级非常关键，因为它说明 TeamCreate 并不是给 leader 单独开了一个待办目录，而是从一开始就把 leader、in-process teammate 和 pane teammate 绑定到同一个 team 级任务池。
 
-源码侧的入口分流和这些文案完全对得上。`src/tools/AgentTool/AgentTool.tsx` 在调用入口就把两条路径分开：带 `team_name` 且带 `name` 的请求会进入 `spawnTeammate()`；否则才继续走普通 subagent path。并且 teammate 不能继续无限套娃式地 spawn teammate，in-process teammate 也被限制不能再起 background subagent。这里的实现后果很明确：team 不是 subagent path 上附带的一个选项，而是从入口开始就独立装配的一套运行时。
+第三层基础设施是 leader 会话内的控制面。TeamCreate 完成后会立即把 `teamContext` 写入 `AppState`，其中至少包含 `teamName`、`teamFilePath`、`leadAgentId` 以及 leader 自己在 `teammates` map 里的条目。源码里还特意说明，不能把 leader 伪装成普通 teammate，否则会破坏 inbox polling 等行为。这个细节说明 leader 虽然属于 team runtime，但职责并不等同于普通成员。它更像 team 的控制面入口，要负责把本地 team 状态投影到当前会话，并为之后的 spawn、轮询和清理建立锚点。
 
-因此，就当前仓库可见证据而言，“team != subagent” 是双侧一致的。文案侧强调的是独立成员、共享任务池、直接通信和自动 idle/shutdown 协议；源码侧落实的是专门的 spawn 分流、team roster、mailbox 和 task list。两边证据形式不同，但划出的边界是一条线。
+所以，TeamCreate 的结果不是“从现在开始可以多 agent 协作”，而是把一个 team 所需的公共地基一次性落好。没有这一步，后续的 teammate 发现、共享任务、mailbox 路由、权限往返和恢复链路都没有共同依附的对象。
 
-## 2. Team 创建不是命名动作，而是把 runtime 的共享地基一次性落地
+## 2. 不同 backend 的 teammate 先被统一成同一种身份，再被放进不同执行载体
 
-`src/tools/TeamCreateTool/TeamCreateTool.ts` 做的不是“给当前会话起一个 team 名”，而是把后续协作要依赖的几类共享载体一起建出来。
+`src/tools/shared/spawnMultiAgent.ts` 说明，Claude Code 对 teammate 的抽象不是“再起一个 Claude 进程”，而是“先生成 team 成员身份，再决定这个身份由哪个 backend 承载”。
 
-第一块是 team config，也就是团队成员注册表。创建时系统会生成 `leadAgentId`，把 team 名、lead session、lead agent 和初始成员写入 `~/.claude/teams/{team}/config.json` 这一类 team file。`src/utils/swarm/teamHelpers.ts` 进一步表明，这份文件不是静态配置，而是持续维护的 roster：成员使用什么 backend、是否活跃、处于什么权限模式、工作目录在哪、绑定哪个 session，都会在这里更新。与之配套的活跃状态切换、模式更新、成员移除和 team 目录清理逻辑，也说明 team 不是 UI 上的临时标签，而是带生命周期的本地状态系统。
+`spawnTeammate()` 先固定一组团队级身份字段，例如 `agentId`、`agentName`、`teamName`、颜色、model、`planModeRequired` 和 `parentSessionId`。这一步发生在 backend 分流之前，因为 team runtime 的其余部件都依赖同一组身份字段。team file 需要这些字段来登记 roster；leader 的 `AppState.teamContext.teammates` 需要这些字段来维护当前可见成员；mailbox 需要用 agent name 路由消息；恢复逻辑也必须依赖 `agentId/agentName/teamName` 把新会话接回原来的 team。
 
-第二块是共享任务池。创建 team 时，`TeamCreateTool` 会重置团队级 task list，并通过 `setLeaderTeamName(...)` 让 leader 后续把任务解析到 team 级目录，而不是自己的 session 目录。`src/utils/tasks.ts` 里的 `getTaskListId()` 也支持这条约束：leader、in-process teammate 和 process teammate 最终都能收敛到同一个 team 级 task list。它的意义不是“顺便建一个待办列表”，而是从 team 出生那一刻起就固定了“成员看到的是同一个共享工作池”。
+身份固定后，系统才进入 backend 选择。`src/utils/swarm/backends/registry.ts` 显示，这里有一套固定优先级和回退策略：在 tmux 内优先 tmux，满足 iTerm2 条件时走 iTerm2，无法使用 pane backend 时回退到 in-process。这个分流体现的重点不在于“支持多少种启动方式”，而在于这些方式都被约束在同一 teammate 模型之下。对于 pane backend，`spawnMultiAgent.ts` 会把 `--agent-id`、`--agent-name`、`--team-name`、`--agent-color`、`--parent-session-id` 等身份参数显式拼进 CLI；对于 in-process backend，则通过 `spawnInProcessTeammate()` 和 `startInProcessTeammate()` 在同一进程里启动隔离 runner。两条路径的执行载体不同，但成员身份模型保持一致。
 
-第三块是 leader 当前会话里的本地控制面，也就是 `AppState.teamContext`。创建 team 后，leader 会立即得到一份本地 team 视图，用来表明自己当前属于哪个 team、谁是 lead、有哪些 teammate 已纳入当前控制面。源码还专门避免把 leader 伪装成普通 teammate，因为这样会破坏 inbox polling 等行为。这说明 leader 的确属于 team runtime，但它承担的是控制面角色，而不是与其他成员完全对称的执行角色。
+`src/utils/teammate.ts` 和 `src/utils/teammateContext.ts` 进一步把这种统一落成了 API 级约束。对 in-process teammate，身份来自 `AsyncLocalStorage` 中的 `TeammateContext`；对 process teammate，身份来自 CLI 注入后保存的 `dynamicTeamContext`。`getAgentId()`、`getAgentName()`、`getTeamName()`、`getParentSessionId()` 都明确按“in-process 上下文优先，动态身份次之”的顺序解析。这意味着 backend 的差异被压缩在身份装配之前，而不是渗透到上层协议里。对 task list、mailbox、teamContext 来说，成员首先是一个具有稳定 `agentId/agentName/teamName` 的 teammate，然后才是“它跑在 tmux、iTerm2 还是同进程”。
 
-所以，team 创建完成后，系统拿到的不是一个名字，而是一套已经具备成员注册表、共享工作池和 leader 本地控制面的运行时地基。后面的 spawn、direct message、idle、shutdown、权限往返和恢复，都是在这组共享地基上继续展开。
+两条 spawn 路径在首条 prompt 投递方式上确实不同。pane teammate 在启动后通过 mailbox 收到第一条 prompt；in-process teammate 则直接进入 runner，不依赖首次 mailbox 投递。这种差异恰好说明，决定一个执行体是否属于 team 的，并不是首条任务经由哪条通道抵达，而是它是否已经被登记进 team file、接入统一 identity，并开始共享同一套 task list 与 mailbox 协议。
 
-## 3. Teammate 的加入，不是“再起一个 agent”，而是接入统一身份和统一协议
+## 3. Team 协作不是 leader 的内存调度，而是 task list 加 mailbox 两条本地协议
 
-`src/tools/shared/spawnMultiAgent.ts` 里的 `spawnTeammate()`，更准确地说是在“把一个执行载体接到 team runtime 上”。
+如果只看表面，很容易把 team 理解成 leader 起多个 worker 然后串行派工。但当前实现的关键事实是：协作中心并不在 leader 进程的内存调度器里，而是放在两条可跨进程共享的本地协议上。
 
-第一步先固定统一身份。无论最终 backend 是 in-process、tmux、split-pane 还是 iTerm2，系统都会先确定一组稳定成员身份：这个成员在 team 里叫什么、属于哪个 team、使用什么模型、需要什么权限模式、挂在哪个父 session 下。字段名本身并不是重点，重点是 backend 差异被放在身份模型之后处理。执行体跑在哪里可以变，但它接入 team runtime 时怎样被识别，必须先统一。
+第一条协议是共享 task list。`src/utils/tasks.ts` 把任务池实现成 `~/.claude/tasks/{taskListId}/` 下的一组 JSON 文件，每个任务独立存储；`createTask`、`claimTask`、`updateTask`、`resetTaskList` 都通过文件锁串行化。这样的实现意味着 task list 从一开始就是面向并发访问的团队级资源，而不是单会话内存数组。只要多个执行体解析到同一个 `taskListId`，它们看到的就是同一份工作池。
 
-第二步把成员登记进 team config，并同步到 leader 当前会话的本地 team 视图。这个动作不只是为了让 UI 里先多一个名字，而是为了让共享任务池、mailbox、模式切换和清理流程都能认出这个成员。team config 解决的是跨 session 可共享的成员事实，leader 本地 `teamContext` 解决的是“当前这个会话现在如何消费这些事实”。
+这条协议对 in-process teammate 的运行时行为还有直接证据。`src/utils/swarm/inProcessRunner.ts` 里，teammate 完成一轮任务后不会自动退出，而是进入持续循环：优先检查 `shutdown_request`，然后处理 leader 消息，再处理 peer 消息，最后尝试从 task list 中 claim 新任务。至少在这条路径上，可以直接确认两件事。第一，成员在 idle 后仍然是 team 的持续组成部分，不是“一次 prompt 跑完就销毁”的子调用。第二，成员可以在空闲时主动扫描共享任务池并领取工作，而不是只能等待 leader 再次显式发令。
 
-第三步才是启动执行载体。pane backend 会把 agent 身份压进 CLI 参数，拉起独立 Claude Code session；in-process backend 则在同一进程内建立隔离的 teammate runtime。`src/utils/swarm/backends/registry.ts` 里固定的 backend 选择与回退顺序说明，backend 是可替换承载层，不是 team 机制本体。
+第二条协议是结构化 mailbox。`src/utils/teammateMailbox.ts` 把 inbox 放在 `~/.claude/teams/{team}/inboxes/{agent}.json`，写入和已读标记都带锁。更重要的是，mailbox 中定义的是结构化协议消息，而不是普通聊天文本。当前可以直接确认的消息类型包括 `idle_notification`、`permission_request/response`、`sandbox_permission_request/response`、`shutdown_request/shutdown_approved/shutdown_rejected`、`mode_set_request`、`plan_approval_request/response`。`isStructuredProtocolMessage()` 进一步说明，这些消息会被当成协议处理，而不是简单塞回对话上下文。
 
-第四步才算真正接入长期协作协议。process teammate 的首条 prompt 不直接硬塞进启动命令，而是在 session 启动后通过 mailbox 投递；in-process teammate 则直接进入 runner。两条路径的启动方式不同，但“真正加入 team”发生在它能按统一身份读 team config、共享同一 task list、参与同一套 mailbox 协议之后。
+leader 侧的 `src/hooks/useInboxPoller.ts` 则说明 mailbox 不是附属通信工具，而是控制面的主要流转通道。leader 会从 inbox 中解析权限请求、sandbox 权限请求、shutdown 响应和 plan approval 响应，再据此更新 team file、任务状态和 `AppState`。与此同时，`src/utils/swarm/teammateInit.ts` 给 process teammate 注册了 Stop hook：会话结束时，它会先把自己在 team config 中标记为 idle，再给 leader 发一条 `idle_notification`。这说明协作的很多关键动作并不是通过共享内存直连完成的，而是必须通过 mailbox 这种可跨会话消费的本地消息协议收束。
 
-这也是 team 与“多开几个 agent”最容易混淆的地方。Claude Code 并不是先有一批 worker，再给它们套上同一个 team 名；更准确的说法是，它把不同 backend 上的独立执行体接入了一套共享身份、共享状态和共享协议。
+需要保持克制的地方也在这里。当前 checkout 能直接证明 in-process teammate 会在 idle 循环中自主 claim task，并逐步消费 mailbox；对 process teammate，则能直接证明它共享同一 task list、同一 mailbox、同一 idle 通知与控制消息机制，但不足以据此断言所有 pane backend 都逐项实现了与 in-process runner 完全相同的轮询顺序。因此更稳妥的结论是：team 协作的协议层是共享 task list 与 mailbox；其中“空闲成员主动 claim 任务”的直接运行时证据目前主要落在 in-process teammate。
 
-## 4. Team 协作靠的是 task list 和 mailbox 两套协议，但“自主 claim”目前只能直接确认 in-process 路径
+## 4. 这套 runtime 之所以能跨 session 成立，是因为状态被故意拆成三层
 
-如果只把 team 理解成“几个 agent 同时跑”，还没有触到当前实现的核心。真正构成协作闭环的是两套并行协议：共享任务池协议和 mailbox 协议。
+Claude Code 里的 team runtime 不是一个集中式大对象，而是被拆到三种不同状态载体里，每一层都只解决自己负责的问题。
 
-共享任务池协议解决“工作如何公开、如何被认领”。`src/utils/tasks.ts` 把 task list 做成 `~/.claude/tasks/{taskListId}/` 下的一组独立 JSON 文件，`createTask`、`claimTask`、`updateTask`、`resetTaskList` 都通过文件锁保护并发访问。这直接说明 task list 一开始就是按跨进程共享工作池设计的，而不是 leader 进程内的一份数组。
+第一层是磁盘上的稳定事实，也就是 team file、task list 和 inbox 文件。team file 保存成员 roster 与团队生命周期事实；task list 保存团队共享工作池；inbox 保存尚未消费的协议消息。因为这些状态落在 `~/.claude` 下的本地目录，多个独立 session 才能共享同一个 team，而不会被 leader 进程的生命周期截断。
 
-但这里必须正面回应证据边界。当前能直接看到“成员空闲后主动扫描任务池并认领未领取任务”的显式逻辑，核心证据来自 `src/utils/swarm/inProcessRunner.ts`。在这条路径里，in-process teammate 完成一轮后会进入 idle 循环，优先处理 shutdown 和其他 mailbox 消息，然后再 `listTasks(...)`，挑选可认领任务并执行 `claimTask(...)`。因此，当前最稳妥的直接结论是：在已确认的 in-process teammate backend 中，调度不是 leader 串行派工，而是允许成员在共享任务池中自主发现并接活。
+第二层是当前会话里的 `AppState.teamContext`。它不是 team file 的简单镜像，而是会话级控制面。leader 依赖它知道自己当前是否正在带队、该轮询哪个 inbox、UI 里应显示哪些 teammates；teammate 则依赖它知道自己属于哪个 team、自己的 `selfAgentId/selfAgentName` 是什么、leader 是谁。`src/utils/swarm/reconnection.ts` 很直接地证明了这一点：`computeInitialTeamContext()` 会在会话启动时读取 `dynamicTeamContext` 和 team file，同步计算出本 session 的 `teamContext`；`initializeTeammateContextFromSession()` 则在恢复场景里根据 transcript 中保留的 `teamName/agentName` 重建同样的会话状态。也就是说，team 并不是通过 leader 进程把某个内存对象“传给”其他成员，而是每个成员都用自己的本地身份和共享文件重新装配出当前运行态。
 
-对 process teammate，本轮证据能直接确认两件事。第一，它与 leader 和其他 teammate 共享同一个 team 级 task list。第二，它也通过 mailbox 接收 prompt、通过 stop hook 或 inbox 回报状态，并参与同一套 shutdown、权限和计划审批协议。至于它是否像 in-process runner 那样存在同等级明确的 idle-claim 循环，本轮证据还不够。更稳妥的写法，是只把 process teammate 写成已经直接确认共享同一任务池与同一控制消息系统，而不把“自主 claim”无差别外推到所有 backend。
+第三层是 mailbox 驱动的时序化控制流。虽然 mailbox 物理上也是磁盘文件，但它与 team file、task list 的职责明显不同。permission、sandbox permission、plan approval、shutdown、mode set 这些动作都有明确的请求方、响应方和消费顺序；它们不适合写成 team file 里的静态字段，也不适合直接附着在 task 上。Claude Code 把这类信息拆成独立 inbox 协议，说明实现上有一个清晰分工：team file 负责稳定成员事实，task list 负责可共享工作池，mailbox 负责时序化协作控制。
 
-mailbox 协议解决的则是点对点控制消息，而不是公开工作状态。`src/utils/teammateMailbox.ts` 把 inbox 放在 `~/.claude/teams/{team}/inboxes/{agent}.json`，写入和标记已读都带锁，并把消息显式分成几组协议动作：一组是生命周期消息，例如 idle 通知和 shutdown 请求/批准；一组是权限与计划控制消息，例如 permission、sandbox permission、plan approval、mode set；再加上一组普通成员消息。这样理解比直接罗列消息类型更接近实现本质，因为系统真正需要的是“谁向谁发起了什么控制动作，以及何时消费它”。
+把这三层合起来看，team runtime 的真正特征就很明确了。它不是由 leader 进程独占的一块内存，而是“磁盘事实 + 会话内控制面 + 文件消息流”的组合。成员可能跑在同一 Node 进程，也可能跑在 tmux 或 iTerm2 的独立 pane 中，但它们仍然能构成同一个 team，因为三层状态载体把跨进程协作所需的信息分开放置并保持一致。
 
-leader 侧的 `src/hooks/useInboxPoller.ts` 进一步证明 mailbox 是协议层而不是聊天附属物。它会根据当前 `teamContext` 决定自己该以谁的身份轮询 inbox，然后把 unread message 分流成权限请求、权限响应、shutdown、plan approval、模式切换和普通消息，再分别回写本地 `AppState`、team file 或任务状态。交互式 REPL 和 print/headless 模式都要显式做这件事，说明团队协作的控制面确实建立在文件消息流之上。
+## 5. `team != subagent` 的根本差异，在于运行时组织方式而不是名字
 
-因此，当前最稳妥的机制总结是：team 协作的核心并不是 leader 挨个给成员派下一步，而是“共享任务池 + mailbox”一起工作。其中自主 claim 已由 in-process 路径直接证实；process teammate 至少明确共享同一任务池和同一控制消息系统，但本轮不应把它写成已经直接确认了同样的 idle-claim 循环。
+`src/tools/AgentTool/AgentTool.tsx` 把这条边界写得很硬。带 `team_name` 且带 `name` 的调用会进入 `spawnTeammate()`；否则才进入普通 agent/subagent 路径。源码还额外限制 teammate 不能继续 spawn teammate，并限制 in-process teammate 不得再启动 background subagent。这表明 team 和 subagent 在实现里不是同一种东西的不同参数组合，而是两条不同的运行时路径。
 
-## 5. 不同 backend 能被压成一个 runtime，因为身份解析和恢复路径被做成了标准件
+subagent 的基本单位更接近一次受控委派。调用者把 prompt 交给一个隔离执行体，等待它处理并返回结果。它当然也可能拥有独立 transcript、独立工具执行、甚至独立 worktree，但它默认仍然处在 caller/worker 关系里，运行的中心是单次任务委派。
 
-同一个 team 同时容纳 in-process teammate 和 process teammate，只有在“成员启动后怎样认出自己是谁、怎样在恢复后接回 team”这件事被标准化时才成立。当前仓库确实把这层做成了统一路径。
+teammate 的单位则是 team 成员。一旦走进 `spawnTeammate()` 这条路径，它就必须被登记进 team roster，获得统一 identity，加入同一个 task list，并开始参与 direct message、idle 通知、shutdown 协商、permission 往返和 plan approval 这类 mailbox 协议。这里的核心不再是“调用者把一个 prompt 交给它”，而是“它进入了一个共享状态和持续协作都已存在的 team runtime”。
 
-`src/utils/teammate.ts` 与 `src/utils/teammateContext.ts` 给出的不是几组零散 helper，而是一套统一身份 API。in-process teammate 的身份放在 `AsyncLocalStorage`；process teammate 的身份放在 `dynamicTeamContext`；读取身份时，上层逻辑先查前者，再查后者。这种组织方式的实际作用是：调用方通常不需要先判断 backend，就能按同一套接口读取 agent id、agent name、team name 和 parent session。
+因此，`team != subagent` 在当前仓库里不是产品层面的措辞选择，而是实现结构差异。team 依赖 team file、共享 task list、mailbox 和 `teamContext` 共同成立；subagent 默认不接入这套长期协作基础设施。两者都叫 agent，但运行时地位完全不同。
 
-process teammate 的启动与恢复链把这种标准化做得更完整。`src/main.tsx` 会把 CLI 注入的 teammate 身份写入动态上下文；`src/utils/swarm/reconnection.ts` 的 `computeInitialTeamContext()` 则在首屏渲染前读出这组身份，再去 team file 补齐 lead agent、team file 路径和初始 `teamContext`。如果是恢复旧 session，`initializeTeammateContextFromSession(...)` 还会根据 transcript 中保存的 `teamName` 与 `agentName` 回读 team file，把当前会话重新接回 team runtime。这个结构说明 process teammate 不是 leader 进程内的临时对象；它退出再恢复后，仍能凭本地持久化状态找回自己的团队身份。
+## 结论
 
-in-process teammate 的接入方式不同，但没有脱离同一结构。它不经 CLI 注入身份，而是通过 `AsyncLocalStorage` 建立隔离上下文；进入运行后同样解析 team 级 task list、读写 mailbox，并遵守同样的 shutdown、权限和计划审批协议。backend 差异主要发生在“启动时如何拿到身份”，而不是“之后是否属于同一套协作系统”。
+Claude Code 当前仓库里的 `agent team`，本质上不是 leader 临时维护的一组并行 worker，而是一套本地 team runtime。`TeamCreateTool` 负责把 team config、共享 task list 和 leader 控制面一次性 bootstrap 出来；`spawnTeammate()` 负责把不同 backend 的执行体接入同一套 identity；共享 task list 和结构化 mailbox 负责真正的协作协议；每个会话里的 `AppState.teamContext` 再把这些落盘事实装配成当前运行态。
 
-因此，把 team runtime 的统一性归因于“它们都是 agent”并不准确。真正把 tmux、pane、iTerm2 和 in-process teammate 压进同一个系统的，是统一身份模型、统一 task list、统一 mailbox 和统一恢复链。
-
-## 6. Team 不是单一对象，因为状态被故意拆成四类，而且 `AppState.teamContext` 不能省
-
-理解 team 为什么是 runtime，最关键的一步是不要把它想成一个巨大的共享内存对象。当前实现至少把状态拆在四类载体里，而且这四层不能轻易并掉。
-
-第一层是 team config，也就是跨 session 的成员事实。它回答“team 里有哪些人、各自的 backend 和模式是什么、当前是否活跃、属于哪个 session”。这层必须持久化，否则 process teammate 重启或恢复后就没有稳定地方重新找回自己，leader 也无法维持稳定 roster。
-
-第二层是 task list，也就是跨进程共享工作池。它回答“现在有哪些公开任务、谁已认领、哪些任务完成或阻塞”。这层必须独立成带锁文件集合，因为多个成员会并发创建、认领和更新任务。把它并进 team config，会让高频并发更新与工作池扫描混在一起；把它只留在某个进程内存里，则会直接失去跨进程共享能力。
-
-第三层是 mailbox，也就是点对点协议通道。它回答“谁向谁发起了 shutdown、权限请求、计划审批、模式切换或普通消息”。它不能被 task list 取代，因为这些动作天然带方向性和时序性；它也不能被 team config 取代，因为 roster 适合存相对稳定的成员事实，不适合承载待消费的请求/响应往返。
-
-第四层是每个会话内的 `AppState.teamContext`，也就是本地运行态投影。这一层最容易被误写成“读盘后的缓存”，但源码里的消费位置说明它更像本地控制面的入口。leader 侧的 `useInboxPoller()` 需要依赖 `teamContext` 判断当前会话是否是 team lead、该以哪个 agent name 轮询 inbox、以及收到的 unread message 应归入哪个 team；没有这层本地投影，当前会话连“我现在该以谁的身份收消息”都无法稳定决定。process teammate 的 `computeInitialTeamContext()` 和 `initializeTeammateContextFromSession()` 也在做同一件事：把 team file 和动态身份转换成本进程启动时立刻可消费的本地 team 视图，否则恢复后的会话无法在首屏前接回自己的 swarm 能力。源码还专门强调 in-process teammate 不应复用 `useInboxPoller()`，因为它与 leader 共享 React context 和 `AppState`；如果继续按普通轮询路径收消息，路由会混乱。这反过来说明 `teamContext` 不是可有可无的缓存，而是消息路由和角色判定规则的一部分。
-
-所以，更稳妥的结论不是抽象地说“四类状态各有职责”，而是：team config 负责跨 session 成员事实，task list 负责跨进程共享工作池，mailbox 负责点对点控制消息，`AppState.teamContext` 负责把这些共享状态变成当前进程当下就能消费的本地控制面。少了最后这一层，leader inbox 轮询、teammate 恢复接入、当前会话的团队身份判断都会失去稳定入口；少了前三层中的任意一层，则跨 session 成员恢复、跨进程任务共享或点对点控制消息中的某一条机制链会直接断掉。
-
-## 7. Team 与 subagent 的根本区别，是运行时结构不同，不是成员数量不同
-
-回到最初的问题，team 和 subagent 虽然都属于 Claude Code 的多 agent 能力，但它们的运行时单位并不一样。
-
-subagent 的默认单位，是一次 caller 发起、worker 执行、结果回流的隔离执行实例。它可以有独立上下文和独立 transcript，但默认不进入 team roster，也不天然拥有 shared task list 与 teammate mailbox 这套长期协作基础设施。换句话说，subagent 更像一次受控委派。
-
-team 的单位则是“协作成员”。一个 teammate 不是只为当前这次 tool call 存在，而是会被写进 team config、接进共享任务池、纳入 mailbox 协议、出现在 leader 本地 team 视图里，并被纳入 idle、shutdown、权限往返和恢复流程。即使某些底层执行能力会复用一般 agent 路径，也不能把它倒推成普通 subagent，因为它在运行前已经先被装配进 team 协议系统。
-
-从实现后果看，差异至少有四点。第一，team 需要额外的 team config、shared task list、mailbox 和 `teamContext`，subagent 默认没有。第二，team 的通信拓扑不是简单 caller/worker，至少文案定义和源码协议层都允许成员直接互发消息，并参与 shutdown、计划审批和权限往返。第三，team 有显式生命周期管理，成员加入、活跃状态变化、恢复和清理都被编码进实现。第四，team backend 可以替换，但身份和协议必须统一；subagent 的主要目标则是完成一次隔离执行，而不是维持一套跨载体一致的协作 runtime。
-
-因此，就当前 checkout 能确认的实现而言，`agent team` 不是“subagent 的加强版”，也不是“多个 subagent 的集合”。它是一套单独的多成员协作运行时结构。
-
-## 8. 结论
-
-Claude Code 当前仓库中的 `agent team`，本质上不是 leader 临时维护的一组 worker，而是一套本地 team runtime。文案侧把它定义成带共享任务池、直接通信和自动协议消息的 teammate 系统；源码侧则把这种边界落实成 team config、shared task list、mailbox、统一 teammate 身份模型和会话内 `AppState.teamContext` 的组合。
-
-更具体地说，`TeamCreateTool` 负责把 team 的共享地基一次性落地；`spawnTeammate()` 负责把不同 backend 上的独立执行体接到统一身份和统一协议上；task list 和 mailbox 共同构成协作协议层，其中 in-process teammate 的自主 claim 已有直接证据，而 process teammate 目前只可直接确认共享同一任务池和同一控制消息系统；`AppState.teamContext` 则把共享状态转成当前会话可立即消费的本地控制面，支撑 inbox routing、leader 视角和恢复接入。
-
-如果只把这套机制理解成“leader 同时开了几个 agent”，就会错过当前实现真正成立的条件。Claude Code 实现的不是一个调度技巧，而是一套由磁盘持久化状态、文件消息流和会话内状态投影共同组成的本地协作协议系统。
+这套实现最关键的地方，不是“可以同时开几个 agent”，而是 Claude Code 把多成员协作拆成了一套可恢复、可跨会话访问、可由不同 backend 共享的本地协议系统。就当前 checkout 能直接确认的证据看，in-process teammate 已经证明了 team 成员可以在 idle 后继续存活并主动消费团队协议；process teammate 则已明确共享同一份 team roster、task list 和 mailbox，并通过动态身份与 team file 在新会话中恢复 `teamContext`。超出这个证据边界的设计动机仍然不宜写死，但就实现结构本身而言，`agent team` 已经明显不是 subagent 的别名。

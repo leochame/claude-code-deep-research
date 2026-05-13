@@ -1,110 +1,73 @@
-# Dream 的实现不是“定时总结”，而是一条受门槛、锁和写回规则约束的 memory consolidation 链
+# Claude Code 的 `dream`，本质上是一条把追加态 memory 蒸馏成持久 topic memory 的 consolidation 链
 
-当前仓库里的 `dream`，实现重点不是“模型定期反思一下”，而是把一批短期、追加态、容易过时的记忆材料，整理成可以跨 session 复用的持久 memory。它解决的问题也不是再多产出一份摘要，而是让 Claude Code 把 assistant mode 里不断累积的 daily logs、既有 topic memory 文件和必要时的 session transcript，收束成一套更稳定的 `MEMORY.md` 索引加 topic files 结构。
+当前仓库里，`dream` 解决的不是“让 agent 定期反思”这种抽象问题，而是更具体的 memory 整理问题：Claude Code 会持续产生 daily log、topic files、`MEMORY.md` 和 session transcript 这几类信息载体，但真正会在后续 session 里反复生效的，只能是被蒸馏过的长期 memory。于是系统把“记录新信息”和“维护长期记忆”拆成两步。第一步允许新信息以追加态材料先落盘；第二步再由 `dream` 把这些零散材料合并、去重、纠错，并回写成后续还会继续被加载的 topic files 与 `MEMORY.md`。按当前 checkout 可以完整追踪的证据，这条链最清楚的实现是 auto-dream：它先判定现在是否值得整理，再用锁文件抢占唯一执行权，把整理工作交给一个受限的 forked worker，最后把修改结果通过 task 层暴露给 UI（[memdir.ts](/Users/leocham/Documents/code/research-open-source/claude-code/src/memdir/memdir.ts#L321), [paths.ts](/Users/leocham/Documents/code/research-open-source/claude-code/src/memdir/paths.ts#L237), [autoDream.ts](/Users/leocham/Documents/code/research-open-source/claude-code/src/services/autoDream/autoDream.ts#L122), [DreamTask.ts](/Users/leocham/Documents/code/research-open-source/claude-code/src/tasks/DreamTask/DreamTask.ts#L1)）。
 
-从当前 checkout 能直接完整追踪的主实现，是 `src/services/autoDream/autoDream.ts` 驱动的 auto-dream 链路，配套包括 memory 目录布局、`.consolidate-lock`、consolidation prompt、forked agent 执行和 `DreamTask` 可视化。仓库里确实还能看到 manual `/dream` 和 nightly dream 的接口痕迹，但没有足够代码把它们展开成同等细度的流程，因此这篇文章会把正文主体收紧到 auto-dream 这条已可证实的 consolidation 机制；对其他入口，只在最后说明它们与这套基础设施的关系边界。
+这也是本文的证据边界。当前仓库能看到手动 `/dream` 的 skill 注册，也能看到 `recordConsolidation()` 被标注为 manual `/dream` 的时间戳写入入口；assistant mode 的 memory prompt 也明确提到 nightly `/dream` skill 或 nightly process 会做蒸馏。但 checkout 里还没有足够证据把手动 `/dream` 或 nightly dream 展开成与 auto-dream 同等细度的执行图。因此本文只把它们当作同类整理机制的旁证与边界说明；正文真正展开的，是 auto-dream 这条可闭合的 consolidation 主链（[index.ts](/Users/leocham/Documents/code/research-open-source/claude-code/src/skills/bundled/index.ts#L24), [consolidationLock.ts](/Users/leocham/Documents/code/research-open-source/claude-code/src/services/autoDream/consolidationLock.ts#L126), [memdir.ts](/Users/leocham/Documents/code/research-open-source/claude-code/src/memdir/memdir.ts#L323)）。
 
-## 1. `dream` 先依赖一套“原始材料”和“蒸馏结果”分离的 memory 布局
+## 1. `dream` 先依赖一套刻意分层的 memory 文件布局
 
-这条机制成立的前提，不是某个 prompt，而是 memory 自身先被拆成不同层次的文件角色。`src/memdir/paths.ts` 和 `src/memdir/memdir.ts` 显示，Claude Code 的 auto-memory 目录至少包含三类关键载体：
+这条 consolidation 链成立的前提不是 prompt，而是 memory 文件各自承担的角色已经被提前分开。assistant mode 的 memory prompt 明确要求 agent 把值得记住的新信息追加到按日期切分的 daily log，而不是直接把 `MEMORY.md` 当成实时可改的主索引；同一段 prompt 又说明这些日志后续会由独立的 nightly `/dream` skill 或 nightly process 蒸馏进 topic files 和 `MEMORY.md`（[memdir.ts](/Users/leocham/Documents/code/research-open-source/claude-code/src/memdir/memdir.ts#L321), [memdir.ts](/Users/leocham/Documents/code/research-open-source/claude-code/src/memdir/memdir.ts#L342), [memdir.ts](/Users/leocham/Documents/code/research-open-source/claude-code/src/memdir/memdir.ts#L348)）。
 
-- 顶层的 `MEMORY.md`，它是入口索引，会被自动加载进上下文；
-- 顶层的 topic files，它们才承载按主题沉淀的长期记忆正文；
-- assistant mode 下的 `logs/YYYY/MM/YYYY-MM-DD.md`，它们是按日期滚动的 daily logs。
+`getAutoMemDailyLogPath()` 把这套分工落实成具体目录形状：assistant mode 产生的是 `logs/YYYY/MM/YYYY-MM-DD.md` 这种按天切分、允许持续追加的日志文件；而 topic files 与 `MEMORY.md` 被描述成 dream 过程蒸馏后的输出（[paths.ts](/Users/leocham/Documents/code/research-open-source/claude-code/src/memdir/paths.ts#L237)）。`MEMORY.md` 在 prompt 里又被进一步定义成自动载入上下文的 distilled index，作用是给未来 session 提供快速定向，而不是承接当天新增事实的实时写入（[memdir.ts](/Users/leocham/Documents/code/research-open-source/claude-code/src/memdir/memdir.ts#L359)）。
 
-这里最关键的实现取舍，是把“采集新信息”和“维护长期索引”拆开。`buildAssistantDailyLogPrompt()` 明确要求模型把新信息按时间戳追加到当天日志，不要重写、重组日志；同一个提示里还明确说，daily log 是 append-only，后续会由单独的 nightly process 蒸馏进 `MEMORY.md` 和 topic files。`getAutoMemDailyLogPath()` 的注释也写得很直接：assistant mode 并不把 `MEMORY.md` 当作实时维护的 live index，而是先把新增信息落到日志，再交给 nightly `/dream` skill 做 distill。
+所以 `dream` 的对象不是“再总结一次对话”，而是把 append-only 的近期痕迹改造成可长期复用的 memory 结构。源码没有直接写出“采集层 / 整理层”这样的设计名词，但从 daily log 的 append-only 约束和 `MEMORY.md` 的 distilled index 定位可以较稳妥地提炼出：Claude Code 故意把廉价记录与昂贵整理拆开，让主交互路径只负责采集 signal，把去重、纠错、压缩索引和删除旧事实这些高成本动作推迟到低频 consolidation。
 
-这决定了 `dream` 的职责边界。它不是新的采集入口，也不是“顺手写点总结”；它站在追加态材料之后，专门负责把 daily log 里的近期信号、已有 topic file 中已经漂移或被推翻的内容，以及必要时从 transcript 窄搜出的上下文，整理回一套更短、更稳、更可检索的长期记忆结构。也正因为如此，正文里谈 `dream` 时，重点不该放在“记了什么”，而应放在“系统怎样把 append-only 材料整理成 distilled memory”。
+## 2. auto-dream 不是“到点就跑”，而是多个 gate 共同决定一次 consolidation 是否值得发生
 
-## 2. auto-dream 的触发不是定时器，而是多重 gate 串起来的低频调度
+当前 checkout 中，真正可完整追踪的调度入口是 `initAutoDream()`。文件头注释先把 gate 顺序写得很清楚：先看距离上次 consolidation 过去了多久，再看 session 积累是否足够，最后才尝试拿锁，因为前两步更便宜（[autoDream.ts](/Users/leocham/Documents/code/research-open-source/claude-code/src/services/autoDream/autoDream.ts#L2)）。这说明 auto-dream 的目标不是做“固定频率总结器”，而是在成本足够低、信号足够多时才启动一次真正的整理。
 
-`initAutoDream()` 把真正的 dream 调度器封装在闭包里。源码开头的注释已经把 gate 顺序写明：先过 time，再看 sessions，最后才碰 lock。这个顺序本身就是实现方案的一部分，因为它说明 dream 被设计成低频后台整理，而不是每轮 stop hook 都跑一次。
+第一道是 enabled gate。`isGateOpen()` 会在 `KAIROS`、remote mode、auto-memory disabled、auto-dream disabled 等场景直接短路（[autoDream.ts](/Users/leocham/Documents/code/research-open-source/claude-code/src/services/autoDream/autoDream.ts#L95)）。这意味着 auto-dream 不是一条脱离运行环境的通用后台线程，而是依赖当前产品模式和 memory 能力都开启后才成立。
 
-第一层是 enabled gate。`isGateOpen()` 会先短路掉几个根本不该触发 consolidation 的环境：`KAIROS` 模式直接返回 false，因为注释说这时改走 disk-skill dream；remote mode 也不允许；如果 auto-memory 没开，或者 auto-dream feature 开关没开，同样直接退出。也就是说，dream 不是一个独立于 memory 系统存在的普适后台线程，它必须先建立在 auto-memory 这套持久目录已经启用的前提上。
+第二道是 time gate。runner 会先读取 `.consolidate-lock` 的 `mtime` 作为 `lastConsolidatedAt`，再把当前时间与配置中的 `minHours` 做比较；默认门槛是 24 小时，窗口未到就直接返回（[autoDream.ts](/Users/leocham/Documents/code/research-open-source/claude-code/src/services/autoDream/autoDream.ts#L130), [autoDream.ts](/Users/leocham/Documents/code/research-open-source/claude-code/src/services/autoDream/autoDream.ts#L140), [consolidationLock.ts](/Users/leocham/Documents/code/research-open-source/claude-code/src/services/autoDream/consolidationLock.ts#L25)）。
 
-第二层是 time gate。`readLastConsolidatedAt()` 并不读取一份单独的调度元数据，而是直接看 `.consolidate-lock` 的 `mtime`。默认配置要求距离上次 consolidation 至少过去 24 小时，GrowthBook 只负责覆盖 `minHours` 和 `minSessions` 这些调度旋钮。这样做把 dream 明确限定为“隔一段时间才值得跑一次”的整理动作，而不是按 turn 粒度维护 memory。
+第三道是 scan throttle 和 session gate。源码专门解释了为什么需要 `SESSION_SCAN_INTERVAL_MS`：只要 time gate 一旦通过，在锁时间戳没有推进的情况下，后续每轮都会继续满足时间条件；如果 session 数仍然不足，而系统又每轮都去扫描 transcript 目录，就会把“等待信号积累”变成持续的无效 IO（[autoDream.ts](/Users/leocham/Documents/code/research-open-source/claude-code/src/services/autoDream/autoDream.ts#L54), [autoDream.ts](/Users/leocham/Documents/code/research-open-source/claude-code/src/services/autoDream/autoDream.ts#L143)）。真正决定是否值得整理的是 `listSessionsTouchedSince(lastAt)`：它列出自上次 consolidation 之后还被更新过的 session，调用方再排除当前 session，并要求数量至少达到 `minSessions`，默认是 5（[autoDream.ts](/Users/leocham/Documents/code/research-open-source/claude-code/src/services/autoDream/autoDream.ts#L153), [autoDream.ts](/Users/leocham/Documents/code/research-open-source/claude-code/src/services/autoDream/autoDream.ts#L163), [autoDream.ts](/Users/leocham/Documents/code/research-open-source/claude-code/src/services/autoDream/autoDream.ts#L166)）。
 
-第三层是 scan throttle。源码里有一个固定的 `SESSION_SCAN_INTERVAL_MS = 10 * 60 * 1000`。它解决的问题很具体：如果时间门槛已经满足，但 session 数量仍然不够，那么每次 stop hook 都去重扫 transcript 目录会很浪费，所以系统先在本地闭包里记住上次扫描时间，十分钟内不重复扫。这个节流并不改变 dream 何时“有资格”触发，而是在 session gate 前面再加一层便宜的反抖。
+这里的语义也比“最近开过多少新 session”更精确。`listSessionsTouchedSince()` 依赖 transcript 文件的 `mtime`，注释明确说它关心的是“上次整理后哪些 session 又被触碰过”，而不是 `birthtime` 意义上的新建时间；同时它只扫描当前 cwd 对应的 transcript 目录，因此它被定位成 skip gate，而不是绝对精确的全局统计（[consolidationLock.ts](/Users/leocham/Documents/code/research-open-source/claude-code/src/services/autoDream/consolidationLock.ts#L110)）。因此 auto-dream 真正在回答的问题是：距离上次整理已经够久，而且近期确实又积累了足够多需要回看的工作痕迹没有。
 
-第四层是 session gate。`listSessionsTouchedSince(lastAt)` 会列出当前项目 transcript 目录里 `mtime` 晚于 `lastAt` 的 session，再由调用方显式排除当前 session，因为当前会话的 transcript 总会是新的。这里用的是 touched since，而不是 created since，注释还专门解释了原因：某些文件系统上 `birthtime` 不可靠。这说明 dream 关心的不是“新建了多少 session”，而是“上次整理之后，有多少历史会话出现了值得重新纳入 consolidation 的活动痕迹”。
+## 3. `.consolidate-lock` 同时承担调度时间戳和并发互斥两种职责
 
-只有这些 gate 都通过，系统才会进入真正的执行阶段。换句话说，auto-dream 的触发条件不是一个简单 cron，而是“环境允许 + 离上次整理够久 + 最近累计了足够多的 session 信号 + 当前没有被节流掉”的组合判断。这样组织的结果，是 `dream` 更像一条按价值触发的后台 consolidation 链，而不是一个每轮自动总结器。
+`dream` 的关键实现组织，不是单独放一个 scheduler 状态，再单独放一个互斥锁，而是把这两类信息叠进同一个 `.consolidate-lock` 文件。`consolidationLock.ts` 开头直接写明：锁文件的 `mtime` 就是 `lastConsolidatedAt`，正文存的是当前持有者 PID（[consolidationLock.ts](/Users/leocham/Documents/code/research-open-source/claude-code/src/services/autoDream/consolidationLock.ts#L1)）。这使同一个文件既能回答“上次什么时候整理成功”，又能回答“现在是不是已经有人在整理”。
 
-## 3. `.consolidate-lock` 被故意做成“调度时间戳”和“互斥锁”共用一个状态载体
+锁文件放在 memory dir 内也有明确原因。源码注释说明，它必须像 memory 一样按 git root 定位，并且即使 memory 路径来自 env 或 settings override，锁也仍然要落在这份 memory 空间本身可写的位置（[consolidationLock.ts](/Users/leocham/Documents/code/research-open-source/claude-code/src/services/autoDream/consolidationLock.ts#L1)）。因此被保护的不是“整个应用里同一时刻只能有一个 dream”，而是“同一份 project-scoped memory 同一时刻只能有一个 consolidator”。
 
-`src/services/autoDream/consolidationLock.ts` 暴露了这套机制里最关键的编码方式：同一个 `.consolidate-lock` 文件同时承载两层状态。
+`tryAcquireConsolidationLock()` 的流程也完全围绕这两种职责展开。它会先读取旧 `mtime` 和 PID；如果锁还没过 stale 窗口，而且 PID 对应进程还活着，就直接把这次 consolidation 拒掉；如果 PID 已死，或者正文无法解析，就允许 reclaim，然后写入自己的 PID，再次读回文件确认自己没有在并发竞争中输掉（[consolidationLock.ts](/Users/leocham/Documents/code/research-open-source/claude-code/src/services/autoDream/consolidationLock.ts#L38), [consolidationLock.ts](/Users/leocham/Documents/code/research-open-source/claude-code/src/services/autoDream/consolidationLock.ts#L60), [consolidationLock.ts](/Users/leocham/Documents/code/research-open-source/claude-code/src/services/autoDream/consolidationLock.ts#L74)）。这一步保证了两个性质同时成立：不会并发改写同一份 memory，也不会因为死掉的旧进程把后续 consolidation 永久堵死。
 
-- 它的 `mtime` 代表 `lastConsolidatedAt`；
-- 它的文件内容记录当前持有者 PID。
+失败和 kill 路径则说明这个锁不仅是互斥器，还是时间语义的一部分。`rollbackConsolidationLock(priorMtime)` 在 fork 失败时会把 `mtime` 回退到抢锁前；若之前根本没有锁文件，则恢复成无文件状态（[consolidationLock.ts](/Users/leocham/Documents/code/research-open-source/claude-code/src/services/autoDream/consolidationLock.ts#L86)）。`autoDream.ts` 在 fork 失败时调用它，`DreamTask.kill()` 也走同一路径（[autoDream.ts](/Users/leocham/Documents/code/research-open-source/claude-code/src/services/autoDream/autoDream.ts#L258), [DreamTask.ts](/Users/leocham/Documents/code/research-open-source/claude-code/src/tasks/DreamTask/DreamTask.ts#L136)）。如果没有这一步，一次失败尝试就会错误推进“上次成功 consolidation 的时间”，让后续本来应该立即重试的整理反而被 time gate 卡住。
 
-这不是普通临时锁文件的用法。系统这样设计，意味着调度器只需一次 `stat` 就能拿到“距离上次成功整理过了多久”；而当真正准备执行时，再读取 body 就能判断是否已有活跃 consolidator 在跑。相比把“调度元数据”和“并发锁”拆成两个文件，这种做法减少了状态面，也把“何时该跑”和“现在能不能跑”压在同一个 memory-local 载体上。
+## 4. 真正执行整理的不是主线程，而是一个读广写窄的 forked worker
 
-获取锁的过程也明显不是“写进去就算赢”。实现会先尝试读取旧 `mtime` 和旧 PID。如果锁最近刚更新过，且 PID 对应的进程还活着，就直接认为当前已有 dream worker 在跑，返回 `null`。如果 PID 已死、body 无法解析，或者锁已经超过 `HOLDER_STALE_MS`，系统才允许回收。写入自己的 PID 后，还会立刻读回文件再次确认：如果读回来的 PID 不是当前进程，说明发生了并发竞争，自己是输家，必须退出。
+当 gate 通过并成功拿锁后，主线程并不自己遍历 transcript 或直接改写 memory。`initAutoDream()` 的职责只是注册 `DreamTask`、准备附加上下文、构造 consolidation prompt，然后把真正的整理工作交给 `runForkedAgent()`（[autoDream.ts](/Users/leocham/Documents/code/research-open-source/claude-code/src/services/autoDream/autoDream.ts#L200), [autoDream.ts](/Users/leocham/Documents/code/research-open-source/claude-code/src/services/autoDream/autoDream.ts#L224)）。topic.md 把这一点要求写得很明确，而源码也支持这种结论：auto-dream 的 stop hook 更像调度器，真正负责 consolidation 的是一个隔离出来的 worker。
 
-这个二次读确认非常关键，因为它说明 dream 的并发控制并不是依赖原子 rename 或专门锁 API，而是在普通文件系统语义上通过“最后写入者获胜，再读确认自己是否获胜”实现互斥。对于一个只需要低频单 worker 的后台整理任务，这种实现很轻，但足够表达竞争结果。
+`buildConsolidationPrompt()` 把这个 worker 的职责拆成四段。第一阶段先 `ls` memory 目录、读 `MEMORY.md`、看已有 topic files，先理解当前长期 memory 已经长什么样；第二阶段把 daily logs 放在最高优先级，只在确实需要具体细节时才允许对 transcript 做窄搜，而且明确禁止整文件阅读大型 JSONL transcript；第三阶段要求把新 signal 合并进 topic files，修正相对时间，删除已被推翻的旧事实；第四阶段再把 `MEMORY.md` 收紧成受行数和体积限制的索引，而不是正文转储（[consolidationPrompt.ts](/Users/leocham/Documents/code/research-open-source/claude-code/src/services/autoDream/consolidationPrompt.ts#L26), [consolidationPrompt.ts](/Users/leocham/Documents/code/research-open-source/claude-code/src/services/autoDream/consolidationPrompt.ts#L33), [consolidationPrompt.ts](/Users/leocham/Documents/code/research-open-source/claude-code/src/services/autoDream/consolidationPrompt.ts#L44), [consolidationPrompt.ts](/Users/leocham/Documents/code/research-open-source/claude-code/src/services/autoDream/consolidationPrompt.ts#L53)）。
 
-失败路径同样围绕这个文件展开。`rollbackConsolidationLock(priorMtime)` 会在 forked agent 失败或用户 kill 任务时，把锁文件的 `mtime` 回退到抢锁前的时间；如果之前根本没有锁文件，就直接删除它。这个回滚语义很重要，因为它防止一次失败的 consolidation 被误记成“刚刚成功整理过”，否则 time gate 会被假性关闭 24 小时。`DreamTask.kill()` 也显式复用了同一回滚逻辑，这说明“用户取消”和“执行失败”在调度语义上被视作同类未完成整理。
+这意味着 `dream` 的核心不是“一句定时总结提示词”，而是一份已经把输入优先级、探索边界、修订原则和输出目标编码进去的 consolidation 任务定义。daily log 是优先读取的 append-only signal；transcript 只是用于补证据的窄搜来源；topic files 是优先修订的长期主题载体；`MEMORY.md` 则被限制为索引入口，而不是再容纳一层原始内容转储。
 
-锁文件为什么要放在 memory dir 内，源码注释也给了直接理由：memory 路径可能来自用户设置或环境变量 override，它的父目录不一定天然可写；而锁如果放在 memory dir 内，就天然和 memory 数据共享同一项目粒度、同一 git-root 键空间和同一可写性前提。这也进一步说明，`.consolidate-lock` 不是一个全局后台守护进程的锁，而是某个项目 memory 空间里的局部整理状态。
+这种“读广写窄”的角色还被权限约束进一步固定。auto-dream 会把只读 Bash 约束放进 `extra`，同时用 `createAutoMemCanUseTool(memoryRoot)` 收敛写权限，只允许在 auto-memory 目录内编辑；再通过 `skipTranscript: true` 避免后台整理把自己的执行过程写回主 transcript（[autoDream.ts](/Users/leocham/Documents/code/research-open-source/claude-code/src/services/autoDream/autoDream.ts#L213), [autoDream.ts](/Users/leocham/Documents/code/research-open-source/claude-code/src/services/autoDream/autoDream.ts#L227), [autoDream.ts](/Users/leocham/Documents/code/research-open-source/claude-code/src/services/autoDream/autoDream.ts#L230)）。源码没有直接写出“这样做是为了把主线程和整理线程解耦”，但从隔离执行、受限写入和不污染主 transcript 这组结构可以较稳妥地提炼出：Claude Code 把 auto-dream 设计成一个受控的后台 consolidator，而不是主对话循环里的任意副作用。
 
-## 4. dream 真正的执行体是受限 forked agent，而不是主线程里的硬编码整理器
+## 5. consolidation 的完成标志，是长期 memory 被原位修订，而不是再多一份历史记录
 
-当 gate 和 lock 都通过后，`autoDream.ts` 并没有直接在 TypeScript 里遍历文件、合并内容、回写索引，而是构造 consolidation prompt，再调用 `runForkedAgent()`。这说明 Claude Code 没有把 dream 实现成固定规则驱动的文档合并器，而是把它建模成一个受限的子代理任务。
+`dream` 与普通总结任务最不同的地方，在于它不是追加一份回顾文本，而是直接修长期 memory。consolidation prompt 要求 worker 优先更新现有 topic files、避免 near-duplicate、把相对时间改成绝对日期、删除被新证据推翻的旧事实；随后再把 `MEMORY.md` 保持在最大行数和体积限制内，只留下指向 topic file 的一行式索引，而不是把主题正文重新搬回索引（[consolidationPrompt.ts](/Users/leocham/Documents/code/research-open-source/claude-code/src/services/autoDream/consolidationPrompt.ts#L46), [consolidationPrompt.ts](/Users/leocham/Documents/code/research-open-source/claude-code/src/services/autoDream/consolidationPrompt.ts#L55)）。
 
-`buildConsolidationPrompt()` 把这项任务压成四个阶段，而且每个阶段都对应明确的输入范围和写回目标。
+这和 assistant mode 的 memory prompt 是同一套分工：新增事实先进入 daily log，`MEMORY.md` 是 nightly 维护的 distilled index，不应该在主交互路径里被直接当作日志文件编辑（[memdir.ts](/Users/leocham/Documents/code/research-open-source/claude-code/src/memdir/memdir.ts#L348), [memdir.ts](/Users/leocham/Documents/code/research-open-source/claude-code/src/memdir/memdir.ts#L362)）。因此，dream 成功的真正含义不是“系统又写出了一篇总结”，而是未来还会被继续加载的 memory 结构已经被修正到更紧凑、更少冲突、更适合复用的状态。
 
-第一阶段是 orient。子代理先 `ls` memory 目录、读取 `MEMORY.md`、略读现有 topic files，并在 assistant-mode 布局下查看 `logs/` 或 `sessions/` 子目录。这个阶段的重点不是发现“所有新内容”，而是先理解当前 memory 已经长成什么样，避免后面写出重复主题或破坏现有索引结构。
+完成路径里还有一个很能说明产品语义的细节。forked worker 结束后，系统会读取 `DreamTask` 中记录到的 `filesTouched`；只有当确实观察到 memory 文件被触碰时，才往主对话追加一条 memory saved message，而且动词被显式设置为 `Improved`（[autoDream.ts](/Users/leocham/Documents/code/research-open-source/claude-code/src/services/autoDream/autoDream.ts#L235)）。这不是机制本体，但它和 prompt 的修订要求互相印证：系统把 dream 理解成对长期 memory 的改良，而不是对原始历史的继续追加。
 
-第二阶段是 gather recent signal。prompt 明确给出优先级：先看 daily logs，再看“已有 memory 是否已经漂移”，最后才允许做 transcript search，而且还给了非常具体的 grep 模式，要求只围绕窄关键词搜 JSONL，不要整份重读 transcript。这里的实现取舍很清楚：transcript 是辅助证据源，不是 dream 的主输入面。它只用来补足某个已经怀疑重要、但在日志或 memory 里不够完整的上下文。
+## 6. `DreamTask` 让后台 consolidation 可见，但它提供的是近似观察面，不是整理逻辑本身
 
-第三阶段是 consolidate。真正的目标不是新建一堆临时总结，而是更新 memory root 顶层的 topic files，把新信号并入已有主题、把相对日期改成绝对日期，并在发现旧事实被推翻时直接修正文档源头。也就是说，dream 不满足于“记下现在的说法”，它被要求主动消解时间漂移和事实冲突。
+如果没有任务层，auto-dream 在用户侧几乎是隐形的。`DreamTask.ts` 文件开头直接说明它的作用：让本来不可见的 forked agent 出现在 footer pill 和后台任务面板里，但 dream agent 本身并没有被改写，这只是复用现有 task registry 做 UI surfacing（[DreamTask.ts](/Users/leocham/Documents/code/research-open-source/claude-code/src/tasks/DreamTask/DreamTask.ts#L1)）。因此它承担的是“把后台整理暴露出来”的职责，而不是决定整理应该怎么做。
 
-第四阶段是 prune and index。prompt 再次强调 `MEMORY.md` 是 index，不是内容 dump，并要求它同时保持在行数和体积上限内。系统甚至给出了一行索引的推荐长度和超长时的处理方式：细节下沉回 topic file，索引只保留 hook。于是 `dream` 的输出不是“多一层汇总材料”，而是把已有长期记忆进一步压缩、除重、纠错。
+具体来说，`registerDreamTask()` 会把 `sessionsReviewing`、`priorMtime` 和 `abortController` 这些运行时信息挂到 task state 上；`makeDreamProgressWatcher()` 则监听 forked worker 的 assistant 消息，收集摘要文本、工具调用数和被 `Edit` / `Write` 工具显式点到的路径，再交给 `addDreamTurn()` 累积到 `turns` 与 `filesTouched` 中（[DreamTask.ts](/Users/leocham/Documents/code/research-open-source/claude-code/src/tasks/DreamTask/DreamTask.ts#L25), [autoDream.ts](/Users/leocham/Documents/code/research-open-source/claude-code/src/services/autoDream/autoDream.ts#L275)）。当用户从后台任务面板 kill 这次 dream 时，`DreamTask.kill()` 还会复用 rollback 路径，把锁时间戳恢复到抢锁前（[DreamTask.ts](/Users/leocham/Documents/code/research-open-source/claude-code/src/tasks/DreamTask/DreamTask.ts#L136)）。
 
-从这四阶段可以看出，dream 的核心不是“模型自己想想最近发生了什么”，而是“系统给出一套明确的 consolidation 作业顺序，让子代理围绕 memory 目录做一次受约束的蒸馏和收口”。
+但这层可见性是近似的，源码甚至主动提醒不要把它当完整写集。`DreamTaskState` 注释明确写出：`filesTouched` 只覆盖在 `onMessage` 中模式匹配到的 `Edit` / `Write` tool_use，不能代表 dream agent 的全部真实写入；phase 也没有去解析 prompt 的四阶段，只是在第一次看到新写路径时从 `starting` 翻到 `updating`（[DreamTask.ts](/Users/leocham/Documents/code/research-open-source/claude-code/src/tasks/DreamTask/DreamTask.ts#L29), [DreamTask.ts](/Users/leocham/Documents/code/research-open-source/claude-code/src/tasks/DreamTask/DreamTask.ts#L20)）。所以 UI 呈现的是“这次后台整理大致在做什么”，而不是精确的执行审计。
 
-## 5. 这个子代理被限制成“读广、写窄”，避免后台整理越界
+## 7. manual `/dream`、auto-dream 与 nightly dream 看起来共享整理目标，但当前只能把 auto-dream 写成完整主链
 
-既然 dream 是交给 forked agent 执行，真正关键的就不是“它能不能自由行动”，而是“它被允许在哪些边界内行动”。`autoDream.ts` 里这部分约束做得很明确。
+当前仓库并不是只有 auto-dream 一处提到 `dream`。`initBundledSkills()` 会在 `KAIROS` 或 `KAIROS_DREAM` 条件下注册 `dream` skill，说明手动 `/dream` 至少不是文案幻影；`recordConsolidation()` 又被注释为 manual `/dream` 的时间戳写入口；assistant mode 的 memory prompt 也持续把 nightly `/dream` skill 或 nightly process 描述成 daily logs 的蒸馏者（[index.ts](/Users/leocham/Documents/code/research-open-source/claude-code/src/skills/bundled/index.ts#L24), [consolidationLock.ts](/Users/leocham/Documents/code/research-open-source/claude-code/src/services/autoDream/consolidationLock.ts#L126), [memdir.ts](/Users/leocham/Documents/code/research-open-source/claude-code/src/memdir/memdir.ts#L321)）。
 
-一层约束来自 prompt 里的额外说明：这次运行的 bash 只能做只读命令，比如 `ls`、`find`、`grep`、`cat`、`stat`、`wc`、`head`、`tail`；任何写文件、重定向或修改状态的 shell 行为都会被拒绝。也就是说，即便子代理会用 bash，它也被引导成一个只读取证工具，而不是自由脚本执行器。
-
-另一层更硬的约束来自 `createAutoMemCanUseTool(memoryRoot)`。根据证据文档和调用方式，可以确认 auto-dream 允许的工具边界大致是：
-
-- `Read`、`Grep`、`Glob` 这类只读工具可以广泛使用；
-- `Bash` 只允许只读行为；
-- `Edit` 和 `Write` 只允许落在 auto-memory 目录内部。
-
-这形成了一个很有意图的权限模型：dream 可以为整理 memory 去广泛读取外围上下文，但真正的写入面必须收缩到 memory root。也就是说，后台 consolidation 可以“读广”，却只能“写窄”。它被允许跨 daily logs、memory files、代码库和 transcript 建立判断，但不被允许顺手修改项目源码或别的工作目录内容。
-
-`skipTranscript: true` 也体现了同样的边界意识。dream 会读取过去的 transcript 来帮助 consolidation，但不会把自己这次后台整理过程再写回主 transcript。`autoDream.ts` 对这点的注释写得很清楚：manual `/dream` 在主循环里运行，权限语义与 auto-dream 不同；而 auto-dream 这条后台 fork 不应该污染主时间线。于是 dream 成了一条“消费 transcript，但不反向制造新的主线噪声”的后台链路。
-
-## 6. `DreamTask` 只把后台整理变成可观察任务面，不负责实现整理本身
-
-如果没有 `DreamTask`，这条 consolidation 链对于用户几乎是不可见的。`autoDream.ts` 会在真正起跑时调用 `registerDreamTask()`，并把 forked agent 的消息交给 `makeDreamProgressWatcher()`。这套逻辑没有改变 dream 的整理规则，它做的事只是把后台 worker 投射到统一任务 UI 上。
-
-`DreamTask` 里暴露的状态非常有限：`sessionsReviewing` 告诉用户这次准备回看多少个 session；`phase` 只有 `starting` 和 `updating` 两档，而且切换条件也很克制，不是解析 prompt 的四阶段，而是第一次观察到 `Edit` 或 `Write` 时才从 `starting` 翻到 `updating`；`turns` 只保留最近若干个 assistant 文本回合，并把 tool uses 折叠成计数。
-
-`filesTouched` 的做法尤其能说明这一层的定位。`makeDreamProgressWatcher()` 只在 assistant 消息中模式匹配 `FileEdit` 和 `FileWrite` 的 `file_path`，把这些路径收集出来，再由 `addDreamTurn()` 去重后挂到任务状态里。`DreamTask.ts` 自己也在注释里承认这是不完整反映：它抓不到 bash 间接写入，也不等于完整真实写集。所以这里的设计目标不是审计，而是给用户一个“至少这些 memory 文件被动过”的近似可视面。
-
-完成路径和失败路径也都围绕这个“观察层”展开。成功时，如果 `filesTouched` 非空，主会话只会收到一条 memory saved message，`verb` 还被改成了 `Improved`，表示这是对既有记忆的整理而不是新增保存。失败时走 `failDreamTask()`，用户 kill 时则由 `DreamTask.kill()` 触发 `abortController` 和锁回滚。也就是说，UI 这一层负责的是让后台 consolidation 可见、可停、可给出简短结果，而不是参与 memory 的具体合并策略。
-
-## 7. 当前最稳的结论：`dream` 是一套共享 consolidation 基础设施，auto-dream 是其中唯一可完整追踪的入口
-
-如果只依据当前 checkout，可以比较稳地说，`dream` 已经不是一个抽象产品名词，而是一套真实存在的 consolidation 基础设施。这个结论的核心证据不是单个 prompt，而是下面这些组件已经在仓库里接上了闭环：
-
-- memory 目录先被拆成 `MEMORY.md`、topic files 和 assistant-mode daily logs；
-- auto-dream 通过 enabled gate、time gate、scan throttle、session gate 与 lock gate 决定何时值得跑；
-- `.consolidate-lock` 同时承担上次整理时间戳和互斥锁；
-- consolidation 由 forked agent 在受限工具集下执行；
-- 结果只允许写回 memory root，并通过 `DreamTask` 提供近似可观察性。
-
-这套闭环足以支持一个明确结论：Claude Code 把“记录新信息”和“整理旧信息”拆成了两个不同机制，而 `dream` 就是后者的核心实现。前者以 append-only 的 daily log 采集近期信号，后者再低频地把这些信号蒸馏回长期 memory。
-
-至于 manual `/dream` 和 nightly dream，当前仓库只能给出保守结论。可以直接确认的证据包括：`src/skills/bundled/index.ts` 会在 `KAIROS` 或 `KAIROS_DREAM` 条件下注册 `dream` skill；`buildAssistantDailyLogPrompt()` 与 `getAutoMemDailyLogPath()` 都把 nightly `/dream` 或 nightly process 写进了日常 memory 流程描述；`recordConsolidation()` 的注释明确说自己用于 manual `/dream` 的时间戳记录。但当前 checkout 没有把 manual `/dream` 的完整执行文件展示出来，因此更稳妥的说法是：这些入口至少共享同类整理目标和部分基础设施，而不能在没有更多代码证据时，把它们写成完全同构的流程。
+这些证据足以支持一个受控结论：manual `/dream`、auto-dream 和 nightly dream 至少共享同类整理目标，也共享 memory 文件布局与部分基础设施。但当前 checkout 还不足以证明它们完全复用同一条执行链，更不足以展开手动 `/dream` 或 nightly process 的完整权限环境、调度位置和 UI 行为。因此更稳妥的写法不是把三者画成一张已确认的统一流程图，而是承认 auto-dream 是当前唯一能被完整追到 gate、锁、forked worker、回写和 UI surface 的实现主链，其他入口只保留为边界说明。
 
 ## 结论
 
-所以，Claude Code 的 `dream` 不应被理解成“定时总结提示词”，而应被理解成一条 memory consolidation 链。它先依赖 append-only daily log 与 distilled memory 分层，再通过低频 gate 决定何时值得整理，用 `.consolidate-lock` 把调度时间和互斥控制压在同一个状态面上，最后把整理动作交给受限 forked agent，在只允许写回 memory root 的前提下修订 topic files 和 `MEMORY.md`。
+在当前仓库里，`dream` 的核心不是“周期性反思”，而是一条把短期 memory 痕迹蒸馏成长期 topic memory 的 consolidation 机制。Claude Code 先通过 daily logs、topic files 与 `MEMORY.md` 的分层，把“不断记录近期 signal”和“维护可长期加载的记忆索引”拆开；再用 enabled gate、time gate、scan throttle、session gate 与 lock gate 决定这次整理是否值得发生；随后把真正的整理工作交给一个读广写窄、且不会污染主 transcript 的 forked worker；最后把结果落回 topic files 与 `MEMORY.md`，并通过 `DreamTask` 把原本后台的动作做成可观察、可中止的 UI 表面。
 
-当前仓库里最完整、最可验证的实现主体是 auto-dream，因此这篇文章把结论强度控制在这里：`dream` 已经被实现成一套真实的持久记忆整理机制，而不是人格化的“做梦”比喻；但 manual `/dream` 和 nightly 入口的完整细节，在本 checkout 下仍应保持保守表述，不应超出证据把它们写得过满。
+因此，理解 Claude Code 的 `dream`，关键不在于把它记成一句 prompt，而在于看清这条机制怎样把 memory 文件布局、触发门槛、`.consolidate-lock`、受限 worker 和索引回写规则拼成一个闭环。基于当前证据，这个闭环可以稳定地写成 auto-dream 的实现方案；manual `/dream` 与 nightly dream 则只能保守地写成共享整理目标与部分基础设施的同类入口，而不能冒写成已经完全展开的同一条实现。
